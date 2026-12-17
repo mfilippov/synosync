@@ -85,6 +85,41 @@ func TestControlHandlersDispatchToEngine(t *testing.T) {
 	}
 }
 
+// kickPool is a fakePool that counts Kick calls.
+type kickPool struct {
+	fakePool
+	kicks atomic.Int32
+}
+
+func (p *kickPool) Kick() { p.kicks.Add(1) }
+
+// TestHandleSyncKicksReconnect: during an outage the engine is parked in a re-dial
+// where the trigger alone only queues, so `synosync sync` must also cut the
+// pool's backoff short - and, before the pool is up, the bring-up loop's.
+func TestHandleSyncKicksReconnect(t *testing.T) {
+	st := openTestStore(t)
+	d, _ := newStatusDaemon(t, st, config.Config{})
+
+	bringUp := d.kick.C()
+	if _, err := d.handleSync(context.Background(), nil); err != nil {
+		t.Fatalf("handleSync before bring-up: %v", err)
+	}
+	select {
+	case <-bringUp:
+	default:
+		t.Error("handleSync did not kick the bring-up backoff")
+	}
+
+	pool := &kickPool{fakePool: fakePool{workers: 2}}
+	d.setPool(pool)
+	if _, err := d.handleSync(context.Background(), nil); err != nil {
+		t.Fatalf("handleSync: %v", err)
+	}
+	if got := pool.kicks.Load(); got != 1 {
+		t.Errorf("pool kicks = %d, want 1", got)
+	}
+}
+
 // TestConcurrentPauseResumeStayConsistent reproduces the handler-to-handler
 // race: an older pause is held while a newer resume arrives. The newer command
 // must wait for the serialized state transition and win everywhere - desired

@@ -6,6 +6,12 @@ Notable changes to synosync. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- After an outage the daemon re-dials every connection that sat idle through it,
+  instead of losing one sync pass to each; `synosync sync` retries a lost connection
+  at once; a long re-dial logs progress every 15 minutes.
+
 ## [0.1.1] - 2026-11-25
 
 ### Security

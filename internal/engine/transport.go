@@ -12,6 +12,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"os"
 	"time"
 
 	"github.com/mfilippov/synosync/internal/actions"
@@ -83,6 +85,68 @@ type sessionPool interface {
 	Acquire(ctx context.Context) (*transport.Session, func(), error)
 	Replace(ctx context.Context, dead *transport.Session) (*transport.Session, func(), error)
 	ReplaceEvent(ctx context.Context) (*transport.Session, error)
+}
+
+// dropMarker is the optional pool capability that records a socket-level drop of one of
+// its sessions, so the sessions dialed alongside it are re-dialed before use
+// (docs/ENGINE.md#stale-connections). Optional so fakes need not grow it.
+type dropMarker interface {
+	MarkDropped(s *transport.Session)
+}
+
+// eventDropNoter is the optional Transport capability pollOnce uses to report that the
+// long poll lost its socket (not a deadline or a wake the client chose to abandon).
+type eventDropNoter interface {
+	NoteEventDropped()
+}
+
+// socketDropped reports whether a turn failed because the socket itself died - a reset,
+// an abort, the kernel's own ETIMEDOUT for a peer that stopped answering, EOF, a write to
+// a closed peer - the failure a sleep, a network change or a server restart inflicts on
+// every socket at once. A turn the CLIENT gave up on (its own turn deadline, the stall
+// watchdog, a cancelled context, a socket deadline it set) is excluded: a slow server is
+// not an outage, and treating it as one would re-dial the whole pool on every stalled
+// transfer. Checked first, because those errors may wrap the I/O error of the deadline
+// that ended them. Not net.Error.Timeout(): it is also true for the kernel's ETIMEDOUT
+// on Unix (not on Windows), which IS a dead socket - only the deadlines are ours.
+func socketDropped(err error) bool {
+	if err == nil ||
+		errors.Is(err, errTurnTimeout) ||
+		errors.Is(err, actions.ErrTransferStalled) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) {
+		return false
+	}
+	var op *net.OpError
+	return errors.As(err, &op) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)
+}
+
+// NoteEventDropped marks the event session as lost to a socket-level failure.
+func (p *poolTransport) NoteEventDropped() {
+	if m, ok := p.pool.(dropMarker); ok {
+		if ev := p.pool.Event(); ev != nil {
+			m.MarkDropped(ev)
+		}
+	}
+}
+
+// staleEventRefresher is the optional Transport capability pollOnce uses to re-dial an
+// event connection that sat idle through a drop the pool has since recovered from,
+// before a long poll is spent finding it dead. Optional so fakes need not grow it.
+type staleEventRefresher interface {
+	RefreshStaleEvent(ctx context.Context) (bool, error)
+}
+
+// RefreshStaleEvent forwards to the pool when it tracks staleness (the production
+// *transport.Pool does); otherwise nothing is ever stale.
+func (p *poolTransport) RefreshStaleEvent(ctx context.Context) (bool, error) {
+	r, ok := p.pool.(staleEventRefresher)
+	if !ok {
+		return false, nil
+	}
+	return r.RefreshStaleEvent(ctx)
 }
 
 // poolTransport adapts a transport.Pool into the Transport seam. It builds a fresh
@@ -191,6 +255,11 @@ func (p *poolTransport) WithWorker(ctx context.Context, fn func(syncClient) erro
 	c := p.newClient(sess)
 	ferr := fn(c)
 	if br, ok := c.(brokenReporter); ok && br.Broken() {
+		if m, ok := p.pool.(dropMarker); ok && socketDropped(ferr) {
+			// The socket died rather than the turn being abandoned: its siblings probably
+			// died with it, so the pool re-dials them before their next use.
+			m.MarkDropped(sess)
+		}
 		// Swap the dead session for a fresh one. Replace closes the dead connection,
 		// re-dials under the pool backoff, and returns the replacement leased; we
 		// release it at once since this turn is done. Do NOT also call release() -

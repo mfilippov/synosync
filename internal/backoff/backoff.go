@@ -8,6 +8,7 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"sync"
 	"time"
 )
 
@@ -94,6 +95,15 @@ func (b *Backoff) Reset() { b.attempt = 0 }
 // Wait sleeps for the next delay, returning early with ctx.Err() if ctx is
 // cancelled first. The sequence advances regardless of which case fires.
 func (b *Backoff) Wait(ctx context.Context) error {
+	return b.WaitKick(ctx, nil)
+}
+
+// WaitKick is Wait that also ends early, with nil, when kick is closed; the
+// sequence is then Reset, so a retry the operator asked for is followed by short
+// delays rather than the ceiling the outage had grown to. A nil kick never fires.
+// Take kick from Kick.C before the attempt that failed, not after: a Fire between
+// that attempt and this call must still cut the wait short.
+func (b *Backoff) WaitKick(ctx context.Context, kick <-chan struct{}) error {
 	t := time.NewTimer(b.Next())
 	defer t.Stop()
 	select {
@@ -101,5 +111,37 @@ func (b *Backoff) Wait(ctx context.Context) error {
 		return ctx.Err()
 	case <-t.C:
 		return nil
+	case <-kick:
+		b.Reset()
+		return nil
 	}
+}
+
+// Kick is a broadcast that cuts short every WaitKick sleeping on it: `synosync
+// sync` fires it so a retry loop parked at the 30 s ceiling tries again now. The
+// zero value is ready to use and it is safe for concurrent use.
+type Kick struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+// C returns the channel the next Fire closes.
+func (k *Kick) C() <-chan struct{} {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.ch == nil {
+		k.ch = make(chan struct{})
+	}
+	return k.ch
+}
+
+// Fire wakes every waiter holding the current channel and arms a fresh one. With
+// no waiter it is a no-op.
+func (k *Kick) Fire() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.ch != nil {
+		close(k.ch)
+	}
+	k.ch = make(chan struct{})
 }

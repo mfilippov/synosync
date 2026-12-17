@@ -57,6 +57,28 @@ code comments and DESIGN §13.
     pool, `withWorker` + the optional per-turn deadline (`limits.op_turn_timeout_s`;
     long-poll and server-sized downloads are deliberately unbounded).
 
+### Stale connections
+
+A drop rarely kills one socket: sleep, a network change or a DSM restart takes every
+idle one. The pool used to re-dial only the socket a turn found dead, so each idle
+worker - and the event connection - cost a failed pass of its own after recovery
+(measured: a DNS outage of 11 h, then three more failed passes, about 50 s each, before
+the first download). Now a drop bumps the pool's `outage` epoch: `Acquire` re-dials
+a worker born before it (dial first, then swap - a cancelled refresh hands the old
+worker back instead of vacating its slot), and `pollOnce` calls `RefreshStaleEvent`
+before the long poll. A drop is either a socket-level failure the engine reports via
+`MarkDropped` at detection (`socketDropped`: reset, abort, EOF, the kernel's ETIMEDOUT -
+never our own turn timeout, stall watchdog or deadline, or a slow server would churn
+the pool; not `Timeout()`, true for ETIMEDOUT on Unix), or a re-dial that had to retry.
+The event socket is marked too - on a socket error, or when a full-length poll outlives
+its deadline on a half-open socket: after sleep the long poll is often first to find
+the outage, and its re-dial succeeds at the first try. The epoch moves only for a session born
+in the current one, so one outage found socket by socket bumps once and a session
+re-dialed after the first discovery is not re-dialed again. A refresh never bumps.
+`synosync sync` fires `Pool.Kick` and the bring-up kick: a retry parked at the 30 s
+ceiling tries again at once with the backoff reset. A streak logs `still re-dialing`
+every 15 min, so an outage of hours shows whether the loop is alive.
+
 ## reconcile.go
 
   - `reconcile.go` - pure store-only inbound reconcile: events → queue ops in
