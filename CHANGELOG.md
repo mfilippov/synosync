@@ -6,6 +6,8 @@ Notable changes to synosync. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-17
+
 ### Fixed
 
 - After an outage the daemon re-dials every connection that sat idle through it,
