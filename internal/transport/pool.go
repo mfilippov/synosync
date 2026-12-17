@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/mfilippov/synosync/internal/auth"
 	"github.com/mfilippov/synosync/internal/backoff"
@@ -177,6 +178,19 @@ type Pool struct {
 	// read via Reconnecting so a status surface can tell "connected" from "parked
 	// in a reconnect loop mid-outage".
 	reconnecting int
+
+	// outage counts the drops the pool has recovered from, and born records the value
+	// each session was dialed under (absent = 0, the Start cohort). A drop rarely kills
+	// one socket alone - a sleep, a network change or a server restart takes every idle
+	// one with it - yet a dead idle socket is only found by the turn that next uses it,
+	// and each such turn costs a failed sync pass. So a recovered drop bumps outage, and
+	// Acquire and RefreshStaleEvent re-dial any session born before it instead of
+	// handing it out (docs/ENGINE.md#stale-connections). Guarded by mu.
+	outage uint64
+	born   map[*Session]uint64
+
+	// kick cuts a reconnect loop's backoff sleep short (Kick).
+	kick backoff.Kick
 }
 
 // NewPool returns a pool that will lease numWorkers worker connections, clamped
@@ -211,7 +225,67 @@ func NewPoolWithLogger(connect Connector, numWorkers int, log *slog.Logger) *Poo
 		closeCh:    make(chan struct{}),
 		pausedCh:   make(chan struct{}),
 		leased:     make(map[*Session]struct{}, numWorkers),
+		born:       make(map[*Session]uint64, numWorkers+1),
 	}
+}
+
+// Kick makes every reconnect loop sleeping in its backoff try again now, with the
+// backoff reset. `synosync sync` calls it: once the network is back, the operator
+// should not have to wait out a delay grown to its ceiling during the outage.
+func (p *Pool) Kick() { p.kick.Fire() }
+
+// stale reports whether s was dialed before the last recovered drop. The caller
+// must hold p.mu.
+func (p *Pool) stale(s *Session) bool { return p.born[s] < p.outage }
+
+// noteOutage bumps the epoch for a drop of a session born under bornAt - unless a
+// drop of the same cohort already bumped it. One outage kills several sockets, found
+// one by one; bumping for each would mark the sessions re-dialed after the first
+// stale again and re-dial them for nothing. The caller must hold p.mu.
+func (p *Pool) noteOutage(bornAt uint64) {
+	if bornAt == p.outage {
+		p.outage++
+	}
+}
+
+// MarkDropped records that s - the event session or a worker - failed on a
+// socket-level error (a reset, an abort, EOF), as opposed to a turn its caller gave
+// up on: every session dialed alongside it is then re-dialed before its next use. The
+// caller classifies the error; a session the pool does not manage is ignored. Call it
+// before Replace/ReplaceEvent, while s is still in the pool.
+func (p *Pool) MarkDropped(s *Session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if s == nil || p.closed || p.paused {
+		return
+	}
+	member := s == p.eventSess
+	for _, w := range p.workers {
+		member = member || w == s
+	}
+	if member {
+		p.noteOutage(p.born[s])
+	}
+}
+
+// RefreshStaleEvent re-dials the event connection when it predates the last
+// recovered drop, so the next long poll is not spent discovering it dead. It
+// reports whether it re-dialed; its errors are ReplaceEvent's.
+func (p *Pool) RefreshStaleEvent(ctx context.Context) (bool, error) {
+	p.mu.Lock()
+	ev := p.eventSess
+	stale := ev != nil && !p.closed && !p.paused && p.stale(ev)
+	p.mu.Unlock()
+	if !stale {
+		return false, nil
+	}
+	p.log.Info("transport: re-dialing the event connection, idle through a dropped connection")
+	// Close-then-dial is safe here, unlike for a worker: the caller is the event loop
+	// on its long-lived run context, the same contract as ReplaceEvent.
+	if _, err := p.replaceEvent(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // pause moves the pool into the paused state and wakes any Acquire waiters by
@@ -514,11 +588,13 @@ func (p *Pool) Acquire(ctx context.Context) (*Session, func(), error) {
 		if paused {
 			pausedErr = p.pausedReason()
 		}
+		stale := false
 		if !closed && !paused {
 			// Record the lease in the same critical section that clears s for
 			// hand-out, so a concurrent Replace either sees s as leased (this
 			// Acquire won) or not yet handed out at all - never a torn in-between.
 			p.leased[s] = struct{}{}
+			stale = p.stale(s)
 		}
 		p.mu.Unlock()
 		switch {
@@ -527,8 +603,54 @@ func (p *Pool) Acquire(ctx context.Context) (*Session, func(), error) {
 		case paused:
 			return nil, nil, pausedErr
 		}
+		if stale {
+			return p.refreshStale(ctx, s)
+		}
 		return s, p.makeRelease(s), nil
 	}
+}
+
+// refreshStale swaps the leased worker s, idle through a drop the pool has since
+// recovered from, for a fresh one before the caller spends a turn finding it dead,
+// and returns the fresh one leased. Unlike Replace it dials BEFORE giving s up: an
+// Acquire ctx may be short, and a cancelled re-dial must hand s back to the pool,
+// not leave its slot vacant for good. It does not bump the epoch - refreshing is
+// not a drop, and bumping would make every refreshed worker stale again.
+func (p *Pool) refreshStale(ctx context.Context, s *Session) (*Session, func(), error) {
+	p.log.Info("transport: re-dialing a worker connection, idle through a dropped connection")
+	fresh, _, err := p.reconnectN(ctx)
+	if err != nil {
+		p.makeRelease(s)()
+		return nil, nil, err
+	}
+	p.mu.Lock()
+	idx := -1
+	for i, w := range p.workers {
+		if w == s {
+			idx = i
+			break
+		}
+	}
+	if p.closed || p.paused || idx < 0 {
+		// Close/pause won the race (or s left the set): keep s where it is - release
+		// knows what to do with it in either state - and drop the fresh session.
+		reason := ErrPoolClosed
+		if !p.closed && p.paused {
+			reason = p.pausedReason()
+		}
+		p.mu.Unlock()
+		_ = fresh.Close()
+		p.makeRelease(s)()
+		return nil, nil, reason
+	}
+	p.workers[idx] = fresh
+	delete(p.leased, s)
+	delete(p.born, s)
+	p.leased[fresh] = struct{}{}
+	p.born[fresh] = p.outage
+	p.mu.Unlock()
+	_ = s.Close()
+	return fresh, p.makeRelease(fresh), nil
 }
 
 // makeRelease builds the once-guarded release closure that returns a worker
@@ -588,6 +710,19 @@ func (p *Pool) makeRelease(s *Session) func() {
 // (auth.ErrClientVersion), wrapped in ErrPoolClientRejected - pauses the pool and
 // is returned without further retries.
 func (p *Pool) reconnect(ctx context.Context) (*Session, error) {
+	sess, _, err := p.reconnectN(ctx)
+	return sess, err
+}
+
+// stillReconnectingEvery spaces the reconnect loop's progress lines: one Warn opens
+// a streak and one Info closes it, and an outage of hours between them used to leave
+// the log silent, so nothing said whether the loop was still alive. A var only so
+// tests can shorten it.
+var stillReconnectingEvery = 15 * time.Minute
+
+// reconnectN is reconnect that also reports how many attempts failed first: a
+// re-dial that needed retries proves an outage, not a single bad socket.
+func (p *Pool) reconnectN(ctx context.Context) (*Session, int, error) {
 	p.mu.Lock()
 	p.reconnecting++
 	p.mu.Unlock()
@@ -602,11 +737,15 @@ func (p *Pool) reconnect(ctx context.Context) (*Session, error) {
 
 	bo := p.newBackoff()
 	failures := 0
+	var since, noted time.Time
 	for {
 		if reason := p.stopReason(ctx); reason != nil {
-			return nil, reason
+			return nil, failures, reason
 		}
 
+		// Taken before the attempt, so a Kick that lands while it dials still cuts
+		// the sleep after it short.
+		kick := p.kick.C()
 		sess, err := p.connect(rctx)
 		if err == nil {
 			// Recheck before handing the session out: a concurrent reconnect may
@@ -614,13 +753,13 @@ func (p *Pool) reconnect(ctx context.Context) (*Session, error) {
 			// which case this fresh session must not be installed.
 			if reason := p.stopReason(ctx); reason != nil {
 				_ = sess.Close()
-				return nil, reason
+				return nil, failures, reason
 			}
 			if failures > 0 {
 				// The closing bookend of the streak the Warn below opened.
 				p.log.Info("transport: connection re-established", "failed_attempts", failures)
 			}
-			return sess, nil
+			return sess, failures, nil
 		}
 		if terminalConnectErr(err) {
 			p.mu.Lock()
@@ -628,31 +767,38 @@ func (p *Pool) reconnect(ctx context.Context) (*Session, error) {
 			// report ErrPoolClosed rather than pausing a pool that is shutting down.
 			if p.closed {
 				p.mu.Unlock()
-				return nil, ErrPoolClosed
+				return nil, failures, ErrPoolClosed
 			}
 			p.pause(pauseSentinel(err))
 			p.mu.Unlock()
-			return nil, fmt.Errorf("%w: %w", pauseSentinel(err), err)
+			return nil, failures, fmt.Errorf("%w: %w", pauseSentinel(err), err)
 		}
 		// connect failed transiently. A cancelled dial context means the caller's
 		// ctx ended or the pool closed - bail with the right reason rather than
 		// retrying. Otherwise sleep the backoff interval, again bailing on the
 		// derived context so Close interrupts the wait.
 		if reason := p.stopReason(ctx); reason != nil {
-			return nil, reason
+			return nil, failures, reason
 		}
-		if failures == 0 {
+		now := time.Now()
+		switch {
+		case failures == 0:
 			// One Warn per streak, not per attempt: an outage can retry for hours,
 			// and the re-established Info above closes the streak. Logged after the
 			// stopReason bail so a shutdown-cancelled dial stays silent.
 			p.log.Warn("transport: connection lost; re-dialing under backoff", "err", err)
+			since, noted = now, now
+		case now.Sub(noted) >= stillReconnectingEvery:
+			p.log.Warn("transport: still re-dialing", "failed_attempts", failures,
+				"for", now.Sub(since).Round(time.Second).String(), "err", err)
+			noted = now
 		}
 		failures++
-		if waitErr := bo.Wait(rctx); waitErr != nil {
+		if waitErr := bo.WaitKick(rctx, kick); waitErr != nil {
 			if reason := p.stopReason(ctx); reason != nil {
-				return nil, reason
+				return nil, failures, reason
 			}
-			return nil, waitErr
+			return nil, failures, waitErr
 		}
 	}
 }
@@ -717,11 +863,13 @@ func (p *Pool) Replace(ctx context.Context, dead *Session) (*Session, func(), er
 	// caller must not release a session it asked to have replaced.
 	p.workers[idx] = nil
 	delete(p.leased, dead)
+	deadBorn := p.born[dead]
+	delete(p.born, dead)
 	p.mu.Unlock()
 
 	_ = dead.Close()
 
-	fresh, err := p.reconnect(ctx)
+	fresh, failures, err := p.reconnectN(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -744,6 +892,13 @@ func (p *Pool) Replace(ctx context.Context, dead *Session) (*Session, func(), er
 	// The replacement is handed back leased, so it is Replace-able in turn (a
 	// second drop on the same chain) until its release runs.
 	p.leased[fresh] = struct{}{}
+	// A re-dial that had to retry proves an outage whatever broke the socket. A
+	// first-try one proves nothing by itself - a turn timeout also lands here - so
+	// a socket-level drop is marked by the caller through MarkDropped instead.
+	if failures > 0 {
+		p.noteOutage(deadBorn)
+	}
+	p.born[fresh] = p.outage
 	p.mu.Unlock()
 	return fresh, p.makeRelease(fresh), nil
 }
@@ -758,6 +913,11 @@ func (p *Pool) Replace(ctx context.Context, dead *Session) (*Session, func(), er
 // cancelled mid-re-dial leaves the event connection nil forever (Event returns
 // nil and the long-poll loop is dead) - the pool never re-dials on its own.
 func (p *Pool) ReplaceEvent(ctx context.Context) (*Session, error) {
+	return p.replaceEvent(ctx)
+}
+
+// replaceEvent is ReplaceEvent's body, shared with RefreshStaleEvent.
+func (p *Pool) replaceEvent(ctx context.Context) (*Session, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -770,13 +930,18 @@ func (p *Pool) ReplaceEvent(ctx context.Context) (*Session, error) {
 	}
 	old := p.eventSess
 	p.eventSess = nil
+	oldBorn := p.outage // no old session: the retries alone decide
+	if old != nil {
+		oldBorn = p.born[old]
+		delete(p.born, old)
+	}
 	p.mu.Unlock()
 
 	if old != nil {
 		_ = old.Close()
 	}
 
-	fresh, err := p.reconnect(ctx)
+	fresh, failures, err := p.reconnectN(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -796,6 +961,13 @@ func (p *Pool) ReplaceEvent(ctx context.Context) (*Session, error) {
 		return nil, reason
 	}
 	p.eventSess = fresh
+	// An event re-dial is routine - every long-poll deadline and every local-change
+	// wake abandons a healthy socket - so only one that had to retry proves an outage
+	// here; a socket-level drop is marked by the caller through MarkDropped.
+	if failures > 0 {
+		p.noteOutage(oldBorn)
+	}
+	p.born[fresh] = p.outage
 	p.mu.Unlock()
 	return fresh, nil
 }

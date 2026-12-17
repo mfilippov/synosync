@@ -466,6 +466,9 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 		// slack that keeps a timed-out reply from being cut short has nothing to protect.
 		deadline = time.Duration(pollTimeout) * time.Second
 	}
+	if err := e.refreshStaleEvent(ctx); err != nil {
+		return err
+	}
 	pollCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	ec, err := e.transport.EventClient()
@@ -651,6 +654,10 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 				// A fairness pass ending here is its expected end (fairnessPollTimeout); only a
 				// full-length poll outliving its deadline says the connection went quiet.
 				e.log.Warn("engine: long poll deadline elapsed; re-dialing event connection", "timeout_s", pollTimeout)
+				// The server answers a held poll by its timeout, so one that outlived it plus
+				// the slack sat on a half-open socket - what a sleep leaves behind when no RST
+				// ever arrives. That is a drop like a reset: the idle workers are as dead.
+				e.noteEventDropped()
 			}
 			if rerr := e.replaceEventConn(ctx, ec); rerr != nil {
 				return rerr
@@ -663,6 +670,12 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 		// socket forever and never recover from a dropped event connection.
 		// A pause/cancel from ReplaceEvent is terminal and surfaced; any other re-dial
 		// error is subordinate to the long-poll error reported below.
+		// A socket-level failure here is usually the first sign of a sleep or a network
+		// change, and the re-dial often succeeds at once: mark it before re-dialing so
+		// the idle workers that died with it are refreshed before their next turn.
+		if socketDropped(err) {
+			e.noteEventDropped()
+		}
 		if rerr := e.replaceEventConn(ctx, ec); rerr != nil {
 			return rerr
 		}
@@ -872,6 +885,38 @@ func (e *Engine) replaceEventConn(ctx context.Context, ec syncClient) error {
 	// contact: without this, the age kept counting from before an outage for as long as the
 	// first poll on the new connection held (issue #6).
 	e.progress.noteServerContact()
+	return nil
+}
+
+// noteEventDropped tells the pool the event socket was lost (docs/ENGINE.md#stale-connections).
+func (e *Engine) noteEventDropped() {
+	if n, ok := e.transport.(eventDropNoter); ok {
+		n.NoteEventDropped()
+	}
+}
+
+// refreshStaleEvent re-dials the event connection when it sat idle through a drop the
+// pool has since recovered from (a worker re-dial, typically). Without it the next long
+// poll found the socket dead, failed the cycle, and only then re-dialed - one more lost
+// pass on the way back from every outage. Errors are handled as replaceEventConn's: the
+// production ones are all terminal and stop Run; anything else is logged, and the poll
+// then finds out for itself.
+func (e *Engine) refreshStaleEvent(ctx context.Context) error {
+	r, ok := e.transport.(staleEventRefresher)
+	if !ok {
+		return nil
+	}
+	redialed, err := r.RefreshStaleEvent(ctx)
+	if err != nil {
+		if isTerminal(err) {
+			return err
+		}
+		e.log.Warn("engine: refreshing a stale event connection failed; polling on it anyway", "err", err)
+		return nil
+	}
+	if redialed {
+		e.progress.noteServerContact()
+	}
 	return nil
 }
 

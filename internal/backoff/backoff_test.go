@@ -74,6 +74,43 @@ func TestBackoffWaitElapses(t *testing.T) {
 	}
 }
 
+// TestBackoffWaitKick: a Fire ends an hour-long wait at once and resets the sequence;
+// a Fire that lands between C and WaitKick still counts; with no waiter it is harmless.
+func TestBackoffWaitKick(t *testing.T) {
+	var k Kick
+	k.Fire() // no waiter yet
+
+	b := &Backoff{Base: time.Hour, Max: time.Hour, Factor: 1}
+	b.Next() // grow the sequence so the reset is observable
+	kick := k.C()
+	k.Fire() // before the wait starts
+	done := make(chan error, 1)
+	go func() { done <- b.WaitKick(context.Background(), kick) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitKick: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitKick slept through a Fire")
+	}
+	if b.attempt != 0 {
+		t.Errorf("attempt = %d after a kick, want 0 (reset)", b.attempt)
+	}
+
+	// The next channel is fresh: it does not fire until the next Fire.
+	select {
+	case <-k.C():
+		t.Fatal("a fired Kick stayed fired")
+	default:
+	}
+
+	// A nil kick behaves as Wait.
+	if err := (&Backoff{Base: time.Millisecond, Max: time.Millisecond, Factor: 1}).WaitKick(context.Background(), nil); err != nil {
+		t.Errorf("WaitKick(nil): %v", err)
+	}
+}
+
 // TestBackoffWaitCancelled returns the context error when cancelled before the
 // delay elapses.
 func TestBackoffWaitCancelled(t *testing.T) {

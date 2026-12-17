@@ -203,6 +203,9 @@ type Daemon struct {
 	// engine isn't up yet. Seeded from the store's persisted value in New so a
 	// pause survives a daemon restart until an explicit resume.
 	wantPaused bool
+
+	// kick cuts the bring-up retry sleep short on `synosync sync` (handleSync).
+	kick backoff.Kick
 }
 
 // New validates deps and constructs a Daemon, filling in production defaults for
@@ -401,6 +404,17 @@ func (d *Daemon) applyPausedState(paused bool) {
 // sync cycle (interrupting an in-flight long-poll). A no-op (still an ack) when
 // the engine isn't up yet.
 func (d *Daemon) handleSync(_ context.Context, _ json.RawMessage) (any, error) {
+	// While the server is unreachable the engine is parked in a re-dial, where the
+	// trigger alone only queues: also cut the retry sleep short - the pool's mid-run
+	// re-dial, or the bring-up loop before the pool is up - so the operator who
+	// just fixed the network does not wait out a delay grown to its ceiling.
+	d.kick.Fire()
+	d.mu.Lock()
+	pool := d.pool
+	d.mu.Unlock()
+	if k, ok := pool.(interface{ Kick() }); ok {
+		k.Kick()
+	}
 	if e := d.getEngine(); e != nil {
 		e.TriggerSync()
 	}
@@ -541,6 +555,9 @@ func terminalStopReason(err error) string {
 func defaultRunSync(ctx context.Context, d *Daemon) error {
 	bo := backoff.New()
 	for {
+		// Taken before the attempt, so a kick that lands while it dials still ends
+		// the sleep after it.
+		kick := d.kick.C()
 		pool := transport.NewPoolWithLogger(d.connector, d.numWorkers, d.log)
 		err := pool.Start(ctx)
 		if err == nil {
@@ -593,7 +610,7 @@ func defaultRunSync(ctx context.Context, d *Daemon) error {
 			return ctx.Err()
 		}
 		d.log.Warn("daemon: connection pool start failed; retrying", "err", err)
-		if werr := bo.Wait(ctx); werr != nil {
+		if werr := bo.WaitKick(ctx, kick); werr != nil {
 			return werr
 		}
 	}
