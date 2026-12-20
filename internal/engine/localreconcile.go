@@ -463,10 +463,11 @@ func (e *Engine) localReconcileWith(ctx context.Context, viewID uint64, queued q
 	if err != nil {
 		return nil, err
 	}
-	// This pass's share of the periodic re-hash loses its hints, so scanView reads those files.
-	for key := range hints {
+	// This pass's share of the periodic re-hash is marked, so scanView re-reads those files.
+	for key, h := range hints {
 		if rehash.covers(key) {
-			delete(hints, key)
+			h.periodic = true
+			hints[key] = h
 		}
 	}
 	entries, unreadable, err := e.scanView(ctx, viewID, hints)

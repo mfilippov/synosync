@@ -80,6 +80,9 @@ type scanHint struct {
 	size  int64
 	mtime int64
 	hash  string
+	// periodic marks a file in this pass's share of the periodic full re-hash (rehashSlice):
+	// it is re-read even when (size, mtime) match, and counted as such in the scan stats.
+	periodic bool
 }
 
 // scanView walks the view's on-disk directory (syncRoot/<viewDir>, the view name or its
@@ -150,12 +153,10 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	// so a plain bool is enough): every entry beneath one symlinked component would otherwise
 	// log the same diagnostic.
 	symlinkEscapeWarned := false
-	// Per-pass memo of path prefixes already proven symlink-free, so the per-entry
-	// noSymlinkEscape check below costs ~one Lstat per NEW component instead of re-walking
-	// every entry's whole ancestor chain. WalkDir is parents-first and
-	// its callback is sequential, so a plain map needs no lock and is always populated before
-	// the children that reuse it. Dropped with this call, so a mid-pass symlink swap is caught
-	// by the next scan (see symlinkMemo).
+	// Memo of path prefixes proven symlink-free during the CURRENT directory's run (reset with
+	// symlinkMemoDir below), so the per-entry noSymlinkEscapeListed check costs ~one Lstat chain
+	// per directory instead of a pair of Lstats per entry. WalkDir's callback is sequential, so
+	// a plain map needs no lock.
 	symlinkOK := make(symlinkMemo)
 	// Per-pass, lazily built index of the view's baseline FOLD keys, consulted by
 	// protectReplacedTracked's case-variant fallback. Built at most once per scan and only if a
@@ -166,7 +167,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	// before that descent must not be reused for the entries the descent produced: dropping
 	// the memo whenever the walk moves to another directory makes the first entry of every
 	// directory re-Lstat the whole ancestor chain, including the directory just descended
-	// into (noSymlinkEscapeMemo re-Lstats each entry's immediate parent on top of that).
+	// into - after its ReadDir, which is what lets the rest of the run reuse that proof.
 	symlinkMemoDir := ""
 	// scanned counts the entries the callback has seen, so the ctx check below costs one
 	// atomic-ish read per scanCtxCheckEvery entries rather than one per entry: on a tree of
@@ -178,6 +179,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	// exists to close. The hash branch therefore checks unconditionally on its own, which is
 	// what bounds the latency to the stats of one batch plus at most one in-flight hash.
 	scanned := 0
+	stats := newScanStats()
 	start := viewAbs
 	if under != "" {
 		start = filepath.Join(viewAbs, filepath.FromSlash(under))
@@ -190,6 +192,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
+			stats.maybeReport(e, viewID, scanned, "")
 		}
 		scanned++
 		if err != nil {
@@ -332,7 +335,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			symlinkMemoDir = parent
 			clear(symlinkOK)
 		}
-		if symErr := e.noSymlinkEscapeMemo(name, rel, symlinkOK); symErr != nil {
+		if symErr := e.noSymlinkEscapeListed(name, rel, d.IsDir(), symlinkOK); symErr != nil {
 			unreadable[relSlash] = true
 			// One Warn per scan pass, not per entry: the symlinked component is shared by every
 			// path beneath it, so a per-entry Warn would be a log wall over the whole view (and
@@ -390,9 +393,20 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			// above still ran before this branch; skipping the open only forgoes the per-open
 			// no-follow recheck, which a swap would expose to the next full pass, never to a
 			// content read here. size/mtime/perm come from the d.Info() lstat already done above.
+			reason := hashFull
 			if hints != nil {
-				if h, ok := hints[normpath.Key(relSlash)]; ok &&
-					h.hash != "" && info.Size() == h.size && info.ModTime().Unix() == h.mtime {
+				h, ok := hints[normpath.Key(relSlash)]
+				switch {
+				case !ok || h.hash == "":
+					reason = hashUntracked
+				case info.Size() != h.size || info.ModTime().Unix() != h.mtime:
+					reason = hashChanged
+				case h.periodic:
+					reason = hashPeriodic
+				default:
+					reason = hashNone
+				}
+				if reason == hashNone {
 					entries = append(entries, scanEntry{
 						relPath:  relSlash,
 						size:     info.Size(),
@@ -478,6 +492,8 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 				unreadable[relSlash] = true
 				return nil
 			}
+			stats.hashed(reason, fi.Size())
+			stats.maybeReport(e, viewID, scanned, relSlash)
 			entries = append(entries, scanEntry{
 				relPath:  relSlash,
 				size:     fi.Size(),
@@ -496,6 +512,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	if walkErr != nil {
 		return nil, nil, fmt.Errorf("engine: scan view %d: %w", viewID, walkErr)
 	}
+	stats.done(e, viewID, scanned)
 	return entries, unreadable, nil
 }
 

@@ -11,6 +11,10 @@ Notable changes to synosync. The format follows
 - A large upload no longer fails on every attempt with "no reply after the keep-alive
   limit": keep-alives the server sends while it is still receiving the file no longer
   count toward the limit.
+- The local scan no longer stats every file twice for its symlink check, only each
+  directory: on a large Windows tree the walk is several times faster.
+- A local scan running longer than a minute logs its progress and why it re-reads
+  files (untracked, changed size or mtime, or the periodic re-hash).
 
 ## [0.1.2] - 2026-12-17
 

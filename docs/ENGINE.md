@@ -122,6 +122,13 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     `adoptViewRootDevice` gates a device change on content evidence, remembers its
     candidate rather than re-sweeping, and remembers an adopted `old→new` move so
     an EMPTY sibling view can corroborate the same renumbering.
+  - The symlink guard (`noSymlinkEscapeListed`) costs one Lstat chain per DIRECTORY
+    run, nothing per file: the memo is reset whenever the walk changes directory, so
+    the run's first entry re-proves the chain AFTER that directory's ReadDir, which
+    lets the parent come from the memo too. A directory entry is still Lstat'ed
+    itself; a file is not (its type comes from the listing, its bytes from the
+    no-follow open). The former parent+entry Lstat per entry was ~4x the walk on a
+    2.5M-entry Windows tree (each Lstat is an open and a close there).
   - A staging-named file (`isStagingName`) is unsurfaced, and one an earlier run
     left behind is logged once and **never deleted** (`stalestaging.go`): the name
     shape is no proof of provenance. "Leftover" takes BOTH not held by this run AND
@@ -130,11 +137,15 @@ every 15 min, so an outage of hours shows whether the loop is alive.
 
 ## localreconcile.go
 
-  - The periodic full re-hash is SPREAD (`rehashSlice`, engine.go): each pass drops the
-    cheap-scan hints of one bucket of paths (FNV of the fold key, `FullRehashInterval`
-    buckets), so every file is re-read once per N passes and no pass re-reads the tree. A
-    whole-tree pass stopped every transfer for 2.7 minutes on a 115 GB NAS, right after
-    every start (the counter begins at 0).
+  - The periodic full re-hash is SPREAD (`rehashSlice`, engine.go): each pass marks the
+    cheap-scan hints of one bucket of paths `periodic` (FNV of the fold key,
+    `FullRehashInterval` buckets), so every file is re-read once per N passes and no
+    pass re-reads the tree. A whole-tree pass stopped every transfer for 2.7 minutes
+    on a 115 GB NAS, right after every start (the counter begins at 0).
+  - A scan running past `scanProgressEvery` (1 min) logs progress and a summary naming
+    why each file was READ (`scanstats.go`: untracked, size/mtime changed, periodic, full
+    re-hash) - a 47-minute, 156 GB pass was otherwise visible only in the process's I/O
+    counters.
   - `localreconcile.go` - outbound diff as a single sorted merge-join
     (O(scan + baselines) memory), move detection, fold-key collision protection,
     and the empty-scan debounce + mount-swap guard: `limits.EmptyScanThreshold`
