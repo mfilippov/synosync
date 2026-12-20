@@ -305,6 +305,14 @@ agreement that no transfer established, it belongs in `markSynced` or nowhere.
   read must step over them (`actions.isKeepAlive`, `auth.readSkippingKeepAlive`);
   one taken as a reply decodes cleanly, carries no verdict and poisons the
   connection. It is not upload-specific - any turn can be preceded by one.
+- **The skip bound counts keep-alives with no request-body progress between them**,
+  not keep-alives per turn (`maxSkippedKeepAlives`, reset on every body write the
+  guard saw). The two-frame upload turns read the reply concurrently with the body,
+  and a live DSM interleaves keep-alives while it receives it: a per-turn count
+  failed every upload longer than nine keep-alive intervals (a 4 GB `resume_upload`,
+  2026-12-20), and the whole-file retry failed the same way forever. Once the body
+  is done the full bound applies; the interval itself is not measured yet - the
+  flood error states the count and the elapsed time.
 
 ## Move endpoints
 

@@ -46,6 +46,10 @@ type idleGuard struct {
 	idle time.Duration
 	// last is the UnixNano timestamp of the most recent read progress.
 	last atomic.Int64
+	// written counts the non-empty writes reported through wrapWriter. The keep-alive
+	// skip bound reads it to tell a server that is still receiving the request body
+	// (its keep-alives are interleaved liveness) from one that only sends keep-alives.
+	written atomic.Uint64
 	// fired records that the watchdog expired the deadline, so the caller can
 	// report the resulting I/O timeout as a stall rather than a generic error.
 	fired  atomic.Bool
@@ -108,6 +112,15 @@ func (g *idleGuard) run() {
 // progress re-arms the budget. It is called from the read path for every read
 // that delivered at least one byte.
 func (g *idleGuard) progress() { g.last.Store(time.Now().UnixNano()) }
+
+// writeProgress re-arms the budget and counts one non-empty body write.
+func (g *idleGuard) writeProgress() {
+	g.written.Add(1)
+	g.progress()
+}
+
+// writes reports how many non-empty body writes the guard has seen so far.
+func (g *idleGuard) writes() uint64 { return g.written.Load() }
 
 // stalled reports whether the watchdog expired the deadline (as opposed to the
 // read failing for its own reasons, or the caller's context cancelling it).
@@ -203,7 +216,7 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 		n, err := p.w.Write(chunk)
 		total += n
 		if n > 0 {
-			p.g.progress()
+			p.g.writeProgress()
 		}
 		if err != nil {
 			return total, err

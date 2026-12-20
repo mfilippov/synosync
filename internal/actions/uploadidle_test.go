@@ -189,3 +189,116 @@ func TestWedgedUploadBodyStillStallsWithinTheIdleBudget(t *testing.T) {
 		t.Error("Broken() = false after a stalled upload, want the connection poisoned so the pool re-dials it")
 	}
 }
+
+// keepAliveDrainServer reads the CmdAction header and the metadata frame, then drains the
+// body frame while sending one unsolicited keep-alive per every bytes of body it has
+// read - the way a live DSM keeps interleaving keep-alives while it receives a multi-GiB
+// body. Once the body is drained it sends after more keep-alives and then reply (nil:
+// none).
+func keepAliveDrainServer(every, after int, reply func() sproto.Value) func(t *testing.T, server net.Conn) {
+	return func(t *testing.T, server net.Conn) {
+		if _, err := sproto.ReadHeader(server); err != nil {
+			return
+		}
+		if _, err := sproto.NewDecoder(server).Decode(); err != nil {
+			return
+		}
+		enc := sproto.NewEncoder(server)
+		keepAlive := func() error {
+			return enc.Encode(sproto.NewMap().Set("type", sproto.String("keep_alive")))
+		}
+		body := &keepAliveReader{r: server, every: every, send: keepAlive}
+		if _, err := sproto.NewDecoder(body).Decode(); err != nil {
+			return
+		}
+		for i := 0; i < after; i++ {
+			if err := keepAlive(); err != nil {
+				return
+			}
+		}
+		if reply != nil {
+			_ = enc.Encode(reply())
+		}
+	}
+}
+
+// keepAliveReader calls send once per every bytes read through it.
+type keepAliveReader struct {
+	r     io.Reader
+	every int
+	acc   int
+	sent  int
+	send  func() error
+}
+
+func (k *keepAliveReader) Read(b []byte) (int, error) {
+	n, err := k.r.Read(b)
+	k.acc += n
+	for k.acc >= k.every {
+		k.acc -= k.every
+		if serr := k.send(); serr != nil {
+			return n, serr
+		}
+		k.sent++
+	}
+	return n, err
+}
+
+// TestKeepAlivesDuringALongUploadBodyAreNotAFlood pins the live failure: a 4 GB
+// resume_upload failed with errKeepAliveFlood on every attempt, because the reply read runs
+// concurrently with the body write and the DSM's keep-alives during the transfer were counted
+// against a per-turn bound. resume_upload re-pushes whole-file, so it never got through. The
+// body moving between keep-alives is what makes them liveness, however many there are.
+func TestKeepAlivesDuringALongUploadBodyAreNotAFlood(t *testing.T) {
+	chunk := slowBody() // 768 KiB: one keep-alive per 16 KiB is 48 of them, 6x the bound
+	conn := serveMock(t, keepAliveDrainServer(16<<10, maxSkippedKeepAlives, func() sproto.Value {
+		return sproto.NewMap().
+			Set("errno", sproto.Int(CodeOK)).
+			Set("file_id", sproto.String("big"))
+	}))
+	c := newClient(conn, "sess")
+
+	node, err := c.ResumeUpload(testContext(t), "tok",
+		ResumeUploadSpec{ParentID: "p", Name: "big.bin", RootNodeID: 1, Size: int64(len(chunk)), Hash: "h"},
+		bytes.NewReader(chunk))
+	if err != nil {
+		t.Fatalf("ResumeUpload err = %v, want nil: keep-alives interleaved with a body that keeps "+
+			"moving are liveness, not a flood", err)
+	}
+	if node.FileID != "big" {
+		t.Errorf("node = %+v, want the created node", node)
+	}
+	if c.Broken() {
+		t.Error("Broken() = true after a successful upload, want the connection reusable")
+	}
+}
+
+// TestKeepAlivesAfterTheUploadBodyAreStillBounded is the mirror: once the body is done
+// nothing moves, so a server that then only sends keep-alives still hits the bound and
+// poisons the connection, as it would on any other turn - the reset must not have turned
+// the bound into an unbounded wait.
+func TestKeepAlivesAfterTheUploadBodyAreStillBounded(t *testing.T) {
+	chunk := slowBody()
+	conn := serveMock(t, keepAliveDrainServer(16<<10, maxSkippedKeepAlives+5, nil))
+	c := newClient(conn, "sess")
+
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer close(done)
+		_, err = c.ResumeUpload(testContext(t), "tok",
+			ResumeUploadSpec{ParentID: "p", Name: "big.bin", RootNodeID: 1, Size: int64(len(chunk)), Hash: "h"},
+			bytes.NewReader(chunk))
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("keep-alives after the body spun the reply read instead of being bounded")
+	}
+	if !errors.Is(err, errKeepAliveFlood) {
+		t.Fatalf("ResumeUpload err = %v, want errKeepAliveFlood", err)
+	}
+	if !c.Broken() {
+		t.Error("Broken() = false after a keep-alive flood, want the connection poisoned")
+	}
+}

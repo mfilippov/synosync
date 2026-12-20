@@ -316,7 +316,27 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	// condition used to carry) handed the caller a keep-alive as the reply, and the oversize arm
 	// deliberately does not poison, so one such frame put a session one reply behind back into the
 	// pool. Alignment was never the issue: the reply the server still owes is.
-	for i := 0; err == nil && isKeepAlive(resp) && i < maxSkippedKeepAlives; i++ {
+	//
+	// The bound counts keep-alives with no request-body progress BETWEEN them, not keep-alives
+	// per turn. The two-frame upload turns read this reply concurrently with the body write, and
+	// a live DSM keeps interleaving keep-alives while it receives a multi-GiB body, so a plain
+	// per-turn count failed every upload whose transfer outlasted nine keep-alive intervals - and
+	// resume_upload re-pushes whole-file, so the retry failed the same way, forever. A peer still
+	// draining the body is live; only keep-alives the body did not move between are counted, so
+	// the bound still applies in full once the body is done (and to every single-frame turn,
+	// whose guard sees no writes at all). The loop stays bounded: the body is finite.
+	start := time.Now()
+	skipped, streak := 0, 0
+	mark := guard.writes()
+	for err == nil && isKeepAlive(resp) {
+		if w := guard.writes(); w != mark {
+			mark, streak = w, 0
+		}
+		if streak == maxSkippedKeepAlives {
+			break
+		}
+		streak++
+		skipped++
 		resp, oversize, err = c.conn.ReadCappedResponseWith(maxReplyInlineBinary, guard.wrap)
 	}
 	// Join the watchdog before reading its verdict, so a guard that fires in the
@@ -332,23 +352,28 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	// so a stale frame becomes the commit evidence for a mutation it does not answer. That is the
 	// reply-evidence doctrine subverted silently, which is worse than the flood it came from.
 	if err == nil && isKeepAlive(resp) {
-		return resp, oversize, guard.stalled(), errKeepAliveFlood
+		// The counts and the elapsed time are the measurement: they state the server's
+		// actual keep-alive cadence on the turn that hit the bound.
+		return resp, oversize, guard.stalled(), fmt.Errorf("%w (%d skipped over %s, the last %d with no request-body progress)",
+			errKeepAliveFlood, skipped, time.Since(start).Round(time.Second), streak)
 	}
 	return resp, oversize, guard.stalled(), err
 }
 
 // errKeepAliveFlood reports that a reply read stepped over maxSkippedKeepAlives unsolicited
-// frames and still had no reply. It is not a malformed REPLY (nothing was read to malform) and
-// not a transport failure: it is a protocol-STATE verdict, and the only cure is a fresh
-// connection, so every caller turns it into a poisoned session. A conforming DSM keep-alives on
-// its own 150s cadence and cannot produce it; a peer flooding the connection can.
+// frames with no request-body progress between them and still had no reply. It is not a
+// malformed REPLY (nothing was read to malform) and not a transport failure: it is a
+// protocol-STATE verdict, and the only cure is a fresh connection, so every caller turns it into
+// a poisoned session.
 var errKeepAliveFlood = errors.New("actions: no reply after the keep-alive limit; the connection is one reply behind")
 
 // maxSkippedKeepAlives bounds how many unsolicited frames one reply read will step
-// over. Keep-alives arrive on the server's own schedule (the `alive` interval, 150s
-// by default), so more than a couple ahead of a single reply is not liveness traffic
-// but a peer flooding the connection; the bound turns that into an ordinary
-// malformed-reply rejection instead of an unbounded loop.
+// over while the request body makes no progress (readCappedReplyGuarded resets the
+// count whenever the body moved). Keep-alives arrive on the server's own schedule,
+// so a run of them with nothing else happening is not liveness traffic but a peer
+// that will not answer; the bound turns that into an ordinary rejection instead of
+// an unbounded loop. The cadence is not measured; errKeepAliveFlood's message
+// carries the count and elapsed time when the bound is hit.
 const maxSkippedKeepAlives = 8
 
 // isKeepAlive reports whether a decoded frame is the server's unsolicited

@@ -6,6 +6,12 @@ Notable changes to synosync. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A large upload no longer fails on every attempt with "no reply after the keep-alive
+  limit": keep-alives the server sends while it is still receiving the file no longer
+  count toward the limit.
+
 ## [0.1.2] - 2026-12-17
 
 ### Fixed
