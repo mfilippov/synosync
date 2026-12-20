@@ -13,6 +13,8 @@ Notable changes to synosync. The format follows
   count toward the limit.
 - The local scan no longer stats every file twice for its symlink check, only each
   directory: on a large Windows tree the walk is several times faster.
+- The local scan reads files that need hashing in parallel (up to 8 at a time), so a
+  first pass over many new files is several times faster.
 - A local scan running longer than a minute logs its progress and why it re-reads
   files (untracked, changed size or mtime, or the periodic re-hash).
 

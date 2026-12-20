@@ -122,6 +122,15 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     `adoptViewRootDevice` gates a device change on content evidence, remembers its
     candidate rather than re-sweeping, and remembers an adopted `old→new` move so
     an EMPTY sibling view can corroborate the same renumbering.
+  - Content hashing runs on a bounded pool (`scanhash.go`, ≤ `maxScanHashWorkers` = 8);
+    the WALK stays sequential and owns every piece of scan state - results are applied
+    back on it. Each file's entry slot is reserved in walk order at dispatch:
+    `mergeScanRows` collapses equal fold keys last-wins after a stable sort, so
+    completion order must never pick the survivor. After joining the pool the scan
+    fails on `ctx.Err()` unconditionally - WalkDir returning nil does not prove the
+    reads finished. Cancellation is bounded by one read buffer per worker. Measured
+    cause: a cold small file costs ~4 ms of open latency on Windows, so one file at a
+    time took hours on 2M new files.
   - The symlink guard (`noSymlinkEscapeListed`) costs one Lstat chain per DIRECTORY
     run, nothing per file: the memo is reset whenever the walk changes directory, so
     the run's first entry re-proves the chain AFTER that directory's ReadDir, which

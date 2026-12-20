@@ -493,6 +493,10 @@ type Engine struct {
 	// when it is nil, so an Engine built literally in a test needs no wiring.
 	lstat func(name string) (os.FileInfo, error)
 
+	// scanHashWorkersOverride, when positive, replaces the scan's hash pool size
+	// (scanHashWorkers); zero means the default. Tests only.
+	scanHashWorkersOverride int
+
 	// The filesystem seams the apply path writes through. Each exists so a test can
 	// inject a host rejection or a filesystem behaviour this client cannot provoke on the
 	// NAME_MAX=255, whole-second, healthy mounts it is developed on: an ENAMETOOLONG from
