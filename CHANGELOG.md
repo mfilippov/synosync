@@ -20,6 +20,8 @@ Notable changes to synosync. The format follows
 - `status` answers fast with a large backlog: it looks up only the failing operations
   instead of decoding the whole queue, and its unresolved-conflict count decodes only
   records that can be in conflict.
+- A queue drain logs where its time goes once a minute: scheduling waits, each upload
+  turn (probe, read, send, commit, ack) and the database's write costs.
 
 ## [0.1.2] - 2026-12-17
 

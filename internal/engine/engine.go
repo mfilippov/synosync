@@ -144,9 +144,11 @@ var errParentGone = errors.New("engine: parent directory removed server-side")
 // use beyond the worker fan-out it manages internally.
 type Engine struct {
 	// progress accumulates what this run has applied, for reporting (progress.go).
-	progress  progress
-	store     *store.Store
-	transport Transport
+	progress progress
+	// drainTiming times the drain's stages for its periodic log line (draintiming.go).
+	drainTiming drainTiming
+	store       *store.Store
+	transport   Transport
 	// syncRoot is the absolute local directory the views are materialised under.
 	syncRoot string
 	// unselectedWarned latches the one Info per view explaining a

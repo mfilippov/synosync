@@ -304,6 +304,11 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     failed push says nothing about the on-disk tree) and, when a drain proved a
     doom it could not record, across passes via `carriedDooms`. Disk-full latches
     `Disk: full` and retries (`diskfull.go` + per-OS lists).
+  - `draintiming.go` - observation only: a drain logs "engine: drain timing" (queue
+    page read, predecessor wait, slot wait, apply, settle, batch; the store's write
+    lock wait, mutation and commit from `store.TakeWriteStats`) and "engine: upload
+    timing" (each `applyUploadOut` turn) once a minute and at its end. Stages nest and
+    overlap across workers, so compare sibling totals, not totals with the window.
 
 ## opbackoff.go
 

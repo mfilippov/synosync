@@ -423,8 +423,10 @@ func (e *Engine) drainQueue(ctx context.Context) error {
 	// corroboration counts its agreeing probes in (absencestreak.go): two path-errors inside
 	// ONE apply are one server condition observed twice, not the repetition a verdict rests on.
 	e.beginDrainPass()
+	e.drainTiming.begin(e.store)
 	before, beforeBytes, _ := e.progress.snapshot()
 	err := e.drainQueueWindows(ctx)
+	e.drainTiming.maybeReport(e.log, e.store, true)
 	// One line per pass that MOVED something, so a long sync leaves a trail in the log an
 	// operator can read after the fact - not only in a `status` they had to be watching.
 	// A pass that applied nothing says nothing, so an idle daemon stays quiet.
@@ -472,7 +474,9 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		// queued. Loading everything here would re-decode the entire remaining queue on
 		// every pass, turning a large backlog into quadratic scanning and unbounded
 		// memory.
+		pageStart := time.Now()
 		ops, err := e.store.PendingOpsNFrom(afterSeq, e.limits.DrainBatch)
+		e.drainTiming.observeSince(stagePage, pageStart)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("engine: read queue: %w", err)
@@ -482,7 +486,9 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		if len(ops) == 0 {
 			return firstErr
 		}
-		if err := e.drainBatch(ctx, ops, &blocked, &dead); err != nil {
+		err = e.drainBatch(ctx, ops, &blocked, &dead)
+		e.drainTiming.maybeReport(e.log, e.store, false)
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -675,6 +681,8 @@ const maxDrainBatch = 256
 // the mark), at which point the ops drain normally again. The suppression is Warned
 // once per absence transition, not per drain.
 func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *blockedKeys, dead *deadOutputs) error {
+	batchStart := time.Now()
+	defer e.drainTiming.observeSince(stageBatch, batchStart)
 	var (
 		wg sync.WaitGroup
 		mu sync.Mutex
@@ -818,6 +826,7 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 		}
 		scheduled = append(scheduled, s)
 		wg.Add(1)
+		dispatched := time.Now()
 		go func(qo store.QueuedOp, s *scheduledOp, preds []*scheduledOp, feeder *scheduledOp, suppress, preBlocked, deadFeeder bool) {
 			defer wg.Done()
 			defer close(s.done)
@@ -827,6 +836,7 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 			if feeder != nil {
 				<-feeder.done
 			}
+			e.drainTiming.observeSince(stagePredWait, dispatched)
 			mu.Lock()
 			if suppress {
 				// The op's view is absent: leave it queued without running it or
@@ -1013,6 +1023,7 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 			// (write, fsync, commit), and with one per worker the worker sits idle through it.
 			// Taken AFTER the predecessors are done, never before: a slot held while waiting on a
 			// predecessor that needs a slot would deadlock the batch.
+			slotWait := time.Now()
 			held := false
 			select {
 			case slots <- struct{}{}:
@@ -1021,7 +1032,10 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 				// applyOp sees the same context and fails at once; it still runs, so the
 				// outcome bookkeeping below stays the one place a failure is recorded.
 			}
+			applyStart := time.Now()
+			e.drainTiming.observe(stageSlotWait, applyStart.Sub(slotWait))
 			err := e.applyOp(ctx, qo)
+			e.drainTiming.observeSince(stageApply, applyStart)
 			if held {
 				<-slots
 			}
@@ -1068,7 +1082,9 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 		}(qo, s, preds, feeder, suppress, preBlocked, deadFeeder)
 	}
 	wg.Wait()
+	settleStart := time.Now()
 	e.settleBatchOutcomes(scheduled, blocked, dead, outputKey)
+	e.drainTiming.observeSince(stageSettle, settleStart)
 	return firstErr
 }
 

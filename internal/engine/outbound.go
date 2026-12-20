@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/store"
@@ -137,8 +138,12 @@ func (e *Engine) applyOutbound(ctx context.Context, qo store.QueuedOp) error {
 	if err != nil {
 		return e.classifyOutboundFailure(ctx, qo, err)
 	}
+	ackStart := time.Now()
 	if err := e.store.Ack(qo.Seq); err != nil {
 		return fmt.Errorf("engine: ack outbound %d: %w", qo.Seq, err)
+	}
+	if op.Type == store.OpUpload {
+		e.drainTiming.observeSince(stageUpAck, ackStart)
 	}
 	// The outbound clean-success path is its own, so it records its own progress. The
 	// earlier acks in this function are the degenerate ones - a read-only view, a

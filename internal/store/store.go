@@ -101,6 +101,9 @@ var ErrLocked = errors.New("store: database is locked by another process")
 // Open and release it with Close.
 type Store struct {
 	db *bolt.DB
+	// writes accumulates the write transactions' lock-wait, run and commit costs for
+	// TakeWriteStats.
+	writes writeStats
 	// batch guards against a Batch closure reaching back for a *Store method, which
 	// deadlocks bolt's writer lock with no timeout and no diagnosis (reentrancy.go).
 	batch batchOwner
@@ -696,7 +699,16 @@ func decodeUint64OK(b []byte) (uint64, bool) {
 // reentrancy guard has one place to stand; see reentrancy.go for what it catches.
 func (s *Store) update(fn func(*bolt.Tx) error) error {
 	s.batch.check("a write")
-	return s.db.Update(fn)
+	var in, out time.Time
+	start := time.Now()
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		in = time.Now()
+		ferr := fn(tx)
+		out = time.Now()
+		return ferr
+	})
+	s.writes.record(start, in, out, time.Now())
+	return err
 }
 
 // view runs fn in a read transaction, guarded the same way. A nested read is the subtler half

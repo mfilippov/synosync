@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"time"
 
 	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/md4"
@@ -72,6 +73,8 @@ func (e *Engine) relocatedUploadPath(op store.Op) (string, error) {
 // single-frame Upload for a small file or the chunked resume_upload for a large one. On
 // success the server-assigned node facts are recorded into the baseline as StateSynced.
 func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
+	t := &e.drainTiming
+	prepStart := time.Now()
 	// Validate containment first so a structurally bad path dead-letters rather than being
 	// sent. This must precede resolveParentID: for a traversal path like "../escape",
 	// path.Dir is ".." and resolveParentID would return errParentUnknown (leaving the op
@@ -155,7 +158,12 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 	var node actions.Node
 	var liveHash string
 	var liveSize, liveMTime int64
+	t.observeSince(stageUpPrep, prepStart)
+	leaseStart := time.Now()
 	werr := e.withWorker(ctx, func(c syncClient) error {
+		heldStart := time.Now()
+		t.observe(stageUpLease, heldStart.Sub(leaseStart))
+		defer t.observeSince(stageUpHeld, heldStart)
 		pc, ok := c.(outboundClient)
 		if !ok {
 			return errNoOutbound
@@ -175,7 +183,9 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 		//     size and reading exactly that many bytes bounds the small path.
 		// A source that vanished surfaces as errUploadSourceGone so applyOutbound drops the op
 		// and reconciles the deletion.
+		step := time.Now()
 		f, fi, oerr := e.openUploadSource(abs)
+		t.observeSince(stageUpOpen, step)
 		if oerr != nil {
 			return oerr
 		}
@@ -196,13 +206,17 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 		// would divert that case - a path the server has since turned into a directory, say - into
 		// an upload-shaped exit for an upload that can no longer happen. Nothing is hashed or sent
 		// before the gate, so a push that will funnel still pays only for the open.
-		if gerr := e.guardUploadTarget(ctx, c, op, baseServerHash); gerr != nil {
+		step = time.Now()
+		gerr := e.guardUploadTarget(ctx, c, op, baseServerHash)
+		t.observeSince(stageUpProbe, step)
+		if gerr != nil {
 			return gerr
 		}
 
 		if liveSize <= e.limits.UploadResumeThreshold {
 			// Read exactly the fstat-reported bytes from the open descriptor: bounded by the
 			// threshold regardless of any concurrent growth, and a consistent snapshot to hash.
+			step = time.Now()
 			content := make([]byte, liveSize)
 			if _, rerr := io.ReadFull(f, content); rerr != nil {
 				if errors.Is(rerr, io.ErrUnexpectedEOF) || errors.Is(rerr, io.EOF) {
@@ -214,7 +228,11 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 			// Hash the exact bytes uploaded (no extra I/O) so the recorded baseline matches
 			// what reached the server, rather than the possibly-stale scan-time hash.
 			liveHash = md4.ContentHash(content)
-			n, uerr := pc.Upload(ctx, parentID, name, liveMTime, e.viewRootNodeID(op.ViewID), content)
+			t.observeSince(stageUpRead, step)
+			root := e.viewRootNodeID(op.ViewID)
+			step = time.Now()
+			n, uerr := pc.Upload(ctx, parentID, name, liveMTime, root, content)
+			t.observeSince(stageUpSend, step)
 			if uerr != nil {
 				// The lost-reply recovery probe is NOT issued here: a small-file Upload poisons
 				// its own connection on EVERY server rejection (the half-written body would
@@ -243,7 +261,9 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 		// would fail on every drain until the file stops growing. Bounding the hash to liveSize
 		// keeps the advertised hash equal to the streamed bytes regardless of any growth, exactly
 		// as the small branch reads only liveSize bytes.
+		step = time.Now()
 		h, herr := hashReaderMD4(io.LimitReader(f, liveSize))
+		t.observeSince(stageUpRead, step)
 		if herr != nil {
 			return fmt.Errorf("hash upload source %q: %w", abs, herr)
 		}
@@ -251,7 +271,9 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 			return fmt.Errorf("seek upload source %q: %w", abs, serr)
 		}
 		liveHash = h
+		step = time.Now()
 		n, uerr := e.resumeUploadFile(ctx, pc, op.ViewID, f, parentID, name, liveSize, liveHash, liveMTime)
+		t.observeSince(stageUpSend, step)
 		if uerr != nil {
 			return uerr
 		}
@@ -348,6 +370,7 @@ func (e *Engine) applyUploadOut(ctx context.Context, op store.Op) error {
 		return fmt.Errorf("%w: upload %d/%q returned no file id and none could be recovered; will retry",
 			errUploadNoFileID, op.ViewID, op.Path)
 	}
+	defer t.observeSince(stageUpCommit, time.Now())
 	return e.markSynced(op.ViewID, op.Path, func(b *store.Baseline) {
 		b.FileID = fileID
 		b.FileType = fileType(false)
@@ -442,6 +465,7 @@ func (e *Engine) recoverUploadFileID(ctx context.Context, c syncClient, op store
 		return nil
 	}
 	viewID := int64(op.ViewID) // #nosec G115 -- a view_id is a non-negative identifier
+	defer e.drainTiming.observeSince(stageUpRecover, time.Now())
 	existing, qerr := c.QueryNode(ctx, viewID, op.Path)
 	if qerr != nil {
 		if br, ok := c.(brokenReporter); ok && br.Broken() {
