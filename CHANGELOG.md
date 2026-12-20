@@ -17,6 +17,9 @@ Notable changes to synosync. The format follows
   first pass over many new files is several times faster.
 - A local scan running longer than a minute logs its progress and why it re-reads
   files (untracked, changed size or mtime, or the periodic re-hash).
+- `status` answers fast with a large backlog: it looks up only the failing operations
+  instead of decoding the whole queue, and its unresolved-conflict count decodes only
+  records that can be in conflict.
 
 ## [0.1.2] - 2026-12-17
 

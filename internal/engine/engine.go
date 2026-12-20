@@ -1774,14 +1774,21 @@ func (e *Engine) failingDetails(lo, hi, limit int) ([]StuckOp, error) {
 	if len(facts) == 0 {
 		return nil, nil
 	}
-	var out []StuckOp
 	// Deliberately CROSS-view (so not scanQueuedInView): the stuck-op facts are keyed by
-	// sequence across the whole queue, and the report names the view on each entry.
-	err := e.store.ScanPending(func(qo store.QueuedOp) error {
-		f, ok := facts[qo.Seq]
-		if !ok {
-			return nil
-		}
+	// sequence across the whole queue, and the report names the view on each entry. Point
+	// lookups by seq, not a queue scan: `status` calls this, and decoding a multi-million-op
+	// backlog to find a handful of failing ops held every `status` for seconds.
+	seqs := make([]uint64, 0, len(facts))
+	for seq := range facts {
+		seqs = append(seqs, seq)
+	}
+	queued, err := e.store.QueuedOpsBySeq(seqs)
+	if err != nil {
+		return nil, fmt.Errorf("engine: list failing ops: %w", err)
+	}
+	out := make([]StuckOp, 0, len(queued))
+	for _, qo := range queued {
+		f := facts[qo.Seq]
 		s := StuckOp{
 			ViewID:    qo.ViewID,
 			Type:      string(qo.Type),
@@ -1801,10 +1808,6 @@ func (e *Engine) failingDetails(lo, hi, limit int) ([]StuckOp, error) {
 			s.Reason = serverErrStreakReason(f.code)
 		}
 		out = append(out, s)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("engine: list failing ops: %w", err)
 	}
 	// Worst first: the op that has failed most is the one to look at, and a stable tiebreak on
 	// path keeps the listing from reshuffling between calls.

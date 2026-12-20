@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -495,6 +496,36 @@ func (s *Store) quarantineCorruptQueueRecords(corrupt []corruptQueueRecord) {
 		s.quarantined.Add(1)
 		s.log().Warn("store: corrupt queue record dead-lettered", "reason", cq.reason)
 	}
+}
+
+// QueuedOpsBySeq returns the queued operations with the given seqs, in ascending seq
+// order, by point lookup in one read transaction: its cost follows len(seqs), not the
+// queue depth. A seq no longer queued is omitted, and so is one whose record does not
+// decode; quarantining that record is left to the next full read, as this lookup is a
+// status helper that must not write.
+func (s *Store) QueuedOpsBySeq(seqs []uint64) ([]QueuedOp, error) {
+	sorted := slices.Clone(seqs)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	var out []QueuedOp
+	err := s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		for _, seq := range sorted {
+			k := encodeUint64(seq)
+			raw := b.Get(k)
+			if raw == nil {
+				continue
+			}
+			if qo, bad := decodeQueueRecord(k, raw); bad == nil {
+				out = append(out, qo)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: look up queued ops: %w", err)
+	}
+	return out, nil
 }
 
 // HasQueuedOps reports whether the durable queue holds at least one record.

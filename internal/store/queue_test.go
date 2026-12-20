@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -753,5 +754,43 @@ func TestHasQueuedOps(t *testing.T) {
 	}
 	if !got {
 		t.Error("a store holding a queued op reports none")
+	}
+}
+
+// TestQueuedOpsBySeqLooksUpOnlyTheGivenOps pins the status helper's point lookup: it
+// returns exactly the named ops still queued, in seq order, omitting an acked seq, an
+// unknown seq and an undecodable record - and it does not quarantine that record, since a
+// status read must not write.
+func TestQueuedOpsBySeqLooksUpOnlyTheGivenOps(t *testing.T) {
+	s, _ := openTemp(t)
+	var seqs []uint64
+	for _, p := range []string{"a", "b", "c", "d", "e"} {
+		seq, err := s.Enqueue(sampleOp(p))
+		if err != nil {
+			t.Fatalf("Enqueue %q: %v", p, err)
+		}
+		seqs = append(seqs, seq)
+	}
+	if err := s.Ack(seqs[1]); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	corruptQueueValue(t, s, seqs[3])
+
+	got, err := s.QueuedOpsBySeq([]uint64{seqs[4], seqs[0], seqs[1], seqs[3], seqs[0], 9999})
+	if err != nil {
+		t.Fatalf("QueuedOpsBySeq: %v", err)
+	}
+	var paths []string
+	for _, qo := range got {
+		paths = append(paths, qo.Path)
+	}
+	if want := []string{"a", "e"}; !slices.Equal(paths, want) {
+		t.Fatalf("QueuedOpsBySeq paths = %v, want %v", paths, want)
+	}
+	if n, err := s.PendingLen(); err != nil || n != 4 {
+		t.Fatalf("PendingLen = %d, %v; want 4 (the corrupt record left queued)", n, err)
+	}
+	if none, err := s.QueuedOpsBySeq(nil); err != nil || len(none) != 0 {
+		t.Fatalf("QueuedOpsBySeq(nil) = %v, %v; want empty", none, err)
 	}
 }
