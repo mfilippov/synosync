@@ -147,7 +147,7 @@ func (c *Client) ResumeUpload(ctx context.Context, token string, spec ResumeUplo
 	)
 	var closedBy atomic.Int32
 	go func() {
-		err := sproto.NewEncoder(guard.wrapWriter(nc)).Encode(meta(protoBody(), body))
+		err := guard.writeBody(nc, meta(protoBody(), body))
 		if err != nil && closedBy.CompareAndSwap(0, closedByBody) {
 			// The body could not be written - the local file shrank, or the read failed - so
 			// the server is waiting for bytes that will never arrive and will never reply.

@@ -325,14 +325,20 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	// draining the body is live; only keep-alives the body did not move between are counted, so
 	// the bound still applies in full once the body is done (and to every single-frame turn,
 	// whose guard sees no writes at all). The loop stays bounded: the body is finite.
+	//
+	// Once the body is written whole the bound is the count AND postBodyGrace for its size, both
+	// spent: the DSM answers a multi-GiB upload only after processing the received file, and
+	// keeps sending keep-alives meanwhile - a live 6 GB upload ran past the bare count's ~16 s
+	// on every attempt. A turn with no body has no grace, so its bound is the count alone.
 	start := time.Now()
 	skipped, streak := 0, 0
 	mark := guard.writes()
+	moved := start
 	for err == nil && isKeepAlive(resp) {
 		if w := guard.writes(); w != mark {
-			mark, streak = w, 0
+			mark, streak, moved = w, 0, time.Now()
 		}
-		if streak == maxSkippedKeepAlives {
+		if streak >= maxSkippedKeepAlives && time.Since(moved) >= postBodyGrace(guard.completedBody()) {
 			break
 		}
 		streak++
@@ -354,8 +360,9 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	if err == nil && isKeepAlive(resp) {
 		// The counts and the elapsed time are the measurement: they state the server's
 		// actual keep-alive cadence on the turn that hit the bound.
-		return resp, oversize, guard.stalled(), fmt.Errorf("%w (%d skipped over %s, the last %d with no request-body progress)",
-			errKeepAliveFlood, skipped, time.Since(start).Round(time.Second), streak)
+		return resp, oversize, guard.stalled(), fmt.Errorf("%w (%d skipped over %s, the last %d with no request-body progress, for %s after a complete %d-byte body)",
+			errKeepAliveFlood, skipped, time.Since(start).Round(time.Second), streak,
+			time.Since(moved).Round(time.Second), guard.completedBody())
 	}
 	return resp, oversize, guard.stalled(), err
 }
@@ -375,6 +382,25 @@ var errKeepAliveFlood = errors.New("actions: no reply after the keep-alive limit
 // an unbounded loop. The cadence is not measured; errKeepAliveFlood's message
 // carries the count and elapsed time when the bound is hit.
 const maxSkippedKeepAlives = 8
+
+// postBodyMinRate is the slowest rate, in bytes per second, at which the server is assumed to
+// process a received upload body before it replies; postBodyGrace derives the wait from it. A
+// var so tests can shrink the grace.
+var postBodyMinRate uint64 = 16 << 20
+
+// postBodyGrace is how long after the last body write a reply read keeps stepping over
+// keep-alives once the body was written WHOLE: its size at postBodyMinRate, so a 6 GB upload may
+// take ~6 minutes to be answered, capped at maxPostBodyGrace. A body that stopped midway gets no
+// grace (the caller passes 0): that peer stopped receiving, it is not processing. It is still a
+// bound - only keep-alives are stepped over meanwhile, and the idle watchdog ends a peer that
+// sends nothing at all.
+func postBodyGrace(bodyBytes uint64) time.Duration {
+	return min(maxPostBodyGrace, time.Duration(float64(bodyBytes)/float64(postBodyMinRate)*float64(time.Second)))
+}
+
+// maxPostBodyGrace caps postBodyGrace, so a huge image cannot hold a worker for hours of
+// keep-alives.
+const maxPostBodyGrace = 30 * time.Minute
 
 // isKeepAlive reports whether a decoded frame is the server's unsolicited
 // keep-alive rather than a reply to the turn in flight.

@@ -28,6 +28,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/mfilippov/synosync/internal/sproto"
 )
 
 // downloadIdleTimeout bounds how long a streamed download reply may go with no
@@ -50,6 +52,13 @@ type idleGuard struct {
 	// skip bound reads it to tell a server that is still receiving the request body
 	// (its keep-alives are interleaved liveness) from one that only sends keep-alives.
 	written atomic.Uint64
+	// wroteBytes sums the bytes of those writes: the size of the body the server has received,
+	// which sets how long it may take to answer after the body (postBodyGrace).
+	wroteBytes atomic.Uint64
+	// bodyDone records that the whole request body was encoded. Only then does the reply read
+	// grant postBodyGrace: a body that stopped moving midway is a stalled peer, not one
+	// processing what it received.
+	bodyDone atomic.Bool
 	// fired records that the watchdog expired the deadline, so the caller can
 	// report the resulting I/O timeout as a stall rather than a generic error.
 	fired  atomic.Bool
@@ -113,14 +122,34 @@ func (g *idleGuard) run() {
 // that delivered at least one byte.
 func (g *idleGuard) progress() { g.last.Store(time.Now().UnixNano()) }
 
-// writeProgress re-arms the budget and counts one non-empty body write.
-func (g *idleGuard) writeProgress() {
+// writeProgress re-arms the budget and counts one non-empty body write of n bytes.
+func (g *idleGuard) writeProgress(n int) {
 	g.written.Add(1)
+	g.wroteBytes.Add(uint64(n)) // #nosec G115 -- n is a positive write count
 	g.progress()
 }
 
 // writes reports how many non-empty body writes the guard has seen so far.
 func (g *idleGuard) writes() uint64 { return g.written.Load() }
+
+// writeBody encodes a two-frame turn's body frame v to w through wrapWriter and, once every
+// byte of it is written, marks the body done.
+func (g *idleGuard) writeBody(w io.Writer, v sproto.Value) error {
+	err := sproto.NewEncoder(g.wrapWriter(w)).Encode(v)
+	if err == nil {
+		g.bodyDone.Store(true)
+	}
+	return err
+}
+
+// completedBody reports the body's size once it was written whole, and 0 before that or for a
+// turn with no body.
+func (g *idleGuard) completedBody() uint64 {
+	if !g.bodyDone.Load() {
+		return 0
+	}
+	return g.wroteBytes.Load()
+}
 
 // stalled reports whether the watchdog expired the deadline (as opposed to the
 // read failing for its own reasons, or the caller's context cancelling it).
@@ -216,7 +245,7 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 		n, err := p.w.Write(chunk)
 		total += n
 		if n > 0 {
-			p.g.writeProgress()
+			p.g.writeProgress(n)
 		}
 		if err != nil {
 			return total, err

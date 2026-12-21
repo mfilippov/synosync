@@ -90,7 +90,7 @@ func (c *Client) Upload(ctx context.Context, parentID, name string, mtime int64,
 	nc := c.conn.NetConn()
 	guard := watchIdle(nc, actionIdleTimeout)
 	bodyErr := make(chan error, 1)
-	go func() { bodyErr <- sproto.NewEncoder(guard.wrapWriter(nc)).Encode(body) }()
+	go func() { bodyErr <- guard.writeBody(nc, body) }()
 
 	resp, oversize, stalled, err := c.readCappedReplyGuarded(guard)
 	if err != nil {
@@ -275,7 +275,7 @@ func (c *Client) uploadDir(ctx context.Context, parentID, name string, mtime, ro
 	guard := watchIdle(c.conn.NetConn(), actionIdleTimeout)
 	bodyErr := make(chan error, 1)
 	go func() {
-		bodyErr <- sproto.NewEncoder(guard.wrapWriter(c.conn.NetConn())).Encode(meta(protoBody()))
+		bodyErr <- guard.writeBody(c.conn.NetConn(), meta(protoBody()))
 	}()
 
 	resp, oversize, stalled, err := c.readCappedReplyGuarded(guard)

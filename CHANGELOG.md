@@ -10,7 +10,8 @@ Notable changes to synosync. The format follows
 
 - A large upload no longer fails on every attempt with "no reply after the keep-alive
   limit": keep-alives the server sends while it is still receiving the file no longer
-  count toward the limit.
+  count toward the limit, and after the file is sent the client waits for the server
+  to process it (up to 30 minutes, by file size).
 - The local scan no longer stats every file twice for its symlink check, only each
   directory: on a large Windows tree the walk is several times faster.
 - The local scan reads files that need hashing in parallel (up to 8 at a time), so a

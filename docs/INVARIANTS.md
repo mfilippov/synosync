@@ -310,9 +310,12 @@ agreement that no transfer established, it belongs in `markSynced` or nowhere.
   guard saw). The two-frame upload turns read the reply concurrently with the body,
   and a live DSM interleaves keep-alives while it receives it: a per-turn count
   failed every upload longer than nine keep-alive intervals (a 4 GB `resume_upload`,
-  2026-12-20), and the whole-file retry failed the same way forever. Once the body
-  is done the full bound applies; the interval itself is not measured yet - the
-  flood error states the count and the elapsed time.
+  2026-12-20), and the whole-file retry failed the same way forever.
+- **After a COMPLETE body the bound is the count AND `postBodyGrace`** (body size at
+  16 MiB/s, capped at 30 min): the DSM processes a received multi-GiB file before
+  replying, sending keep-alives every ~2 s, and 8 of them (16 s) failed every 6 GB
+  upload (2026-12-21). A body stalled midway gets no grace - that peer stopped
+  receiving. The flood error states the count, the elapsed time and the body size.
 
 ## Move endpoints
 

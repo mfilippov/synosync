@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -196,6 +197,12 @@ func TestWedgedUploadBodyStillStallsWithinTheIdleBudget(t *testing.T) {
 // body. Once the body is drained it sends after more keep-alives and then reply (nil:
 // none).
 func keepAliveDrainServer(every, after int, reply func() sproto.Value) func(t *testing.T, server net.Conn) {
+	return keepAliveDrainServerPaced(every, after, 0, reply)
+}
+
+// keepAliveDrainServerPaced is keepAliveDrainServer with the after-body keep-alives sent pace
+// apart, as a server still processing the received body sends them.
+func keepAliveDrainServerPaced(every, after int, pace time.Duration, reply func() sproto.Value) func(t *testing.T, server net.Conn) {
 	return func(t *testing.T, server net.Conn) {
 		if _, err := sproto.ReadHeader(server); err != nil {
 			return
@@ -212,6 +219,7 @@ func keepAliveDrainServer(every, after int, reply func() sproto.Value) func(t *t
 			return
 		}
 		for i := 0; i < after; i++ {
+			time.Sleep(pace)
 			if err := keepAlive(); err != nil {
 				return
 			}
@@ -278,6 +286,7 @@ func TestKeepAlivesDuringALongUploadBodyAreNotAFlood(t *testing.T) {
 // poisons the connection, as it would on any other turn - the reset must not have turned
 // the bound into an unbounded wait.
 func TestKeepAlivesAfterTheUploadBodyAreStillBounded(t *testing.T) {
+	setPostBodyMinRate(t, math.MaxUint64) // no grace: the count alone bounds the wait
 	chunk := slowBody()
 	conn := serveMock(t, keepAliveDrainServer(16<<10, maxSkippedKeepAlives+5, nil))
 	c := newClient(conn, "sess")
@@ -300,5 +309,100 @@ func TestKeepAlivesAfterTheUploadBodyAreStillBounded(t *testing.T) {
 	}
 	if !c.Broken() {
 		t.Error("Broken() = false after a keep-alive flood, want the connection poisoned")
+	}
+}
+
+// setPostBodyMinRate overrides postBodyMinRate for one test.
+func setPostBodyMinRate(t *testing.T, rate uint64) {
+	t.Helper()
+	prev := postBodyMinRate
+	postBodyMinRate = rate
+	t.Cleanup(func() { postBodyMinRate = prev })
+}
+
+// TestKeepAlivesWhileTheServerProcessesTheBodyAreWaitedOut pins the second live failure: after
+// the whole 6 GB body of a resume_upload, the DSM kept sending keep-alives for longer than the
+// bare count allowed (8 over 16 s) while it processed the file, so the upload failed on every
+// attempt. Within the body's postBodyGrace those keep-alives are stepped over and the reply that
+// follows them is read.
+func TestKeepAlivesWhileTheServerProcessesTheBodyAreWaitedOut(t *testing.T) {
+	chunk := slowBody()
+	setPostBodyMinRate(t, uint64(len(chunk))) // grace: 1 s for this body
+	conn := serveMock(t, keepAliveDrainServerPaced(16<<10, 3*maxSkippedKeepAlives, 10*time.Millisecond, func() sproto.Value {
+		return sproto.NewMap().
+			Set("errno", sproto.Int(CodeOK)).
+			Set("file_id", sproto.String("big"))
+	}))
+	c := newClient(conn, "sess")
+
+	node, err := c.ResumeUpload(testContext(t), "tok",
+		ResumeUploadSpec{ParentID: "p", Name: "big.bin", RootNodeID: 1, Size: int64(len(chunk)), Hash: "h"},
+		bytes.NewReader(chunk))
+	if err != nil {
+		t.Fatalf("ResumeUpload err = %v, want nil: keep-alives while the server processes the body "+
+			"are within the grace", err)
+	}
+	if node.FileID != "big" || c.Broken() {
+		t.Errorf("node = %+v, broken = %v; want the created node on a reusable connection", node, c.Broken())
+	}
+}
+
+// TestKeepAlivesPastThePostBodyGraceAreAFlood pins that the grace is a bound: a server that keeps
+// sending only keep-alives after the body still fails the turn once both the count and the grace
+// are spent, and not before the grace is.
+func TestKeepAlivesPastThePostBodyGraceAreAFlood(t *testing.T) {
+	chunk := slowBody()
+	setPostBodyMinRate(t, uint64(len(chunk))*5) // grace: 200 ms for this body
+	conn := serveMock(t, keepAliveDrainServerPaced(16<<10, 500, 10*time.Millisecond, nil))
+	c := newClient(conn, "sess")
+
+	start := time.Now()
+	_, err := c.ResumeUpload(testContext(t), "tok",
+		ResumeUploadSpec{ParentID: "p", Name: "big.bin", RootNodeID: 1, Size: int64(len(chunk)), Hash: "h"},
+		bytes.NewReader(chunk))
+	elapsed := time.Since(start)
+	if !errors.Is(err, errKeepAliveFlood) || !c.Broken() {
+		t.Fatalf("ResumeUpload err = %v, broken = %v; want errKeepAliveFlood on a poisoned connection", err, c.Broken())
+	}
+	if elapsed < 200*time.Millisecond || elapsed > 3*time.Second {
+		t.Errorf("the turn failed after %s, want just past the 200 ms grace", elapsed)
+	}
+}
+
+// TestKeepAlivesDuringAStalledBodyGetNoGrace pins that the post-body grace is for a server
+// processing a COMPLETE body: one that stops reading the body midway while sending keep-alives is
+// a stalled peer, and the bare count bounds it however large the body is.
+func TestKeepAlivesDuringAStalledBodyGetNoGrace(t *testing.T) {
+	chunk := slowBody()
+	setPostBodyMinRate(t, 1) // a grace of days, were it granted
+	conn := serveMock(t, func(t *testing.T, server net.Conn) {
+		if _, err := sproto.ReadHeader(server); err != nil {
+			return
+		}
+		if _, err := sproto.NewDecoder(server).Decode(); err != nil {
+			return
+		}
+		if _, err := io.ReadFull(server, make([]byte, 64<<10)); err != nil {
+			return
+		}
+		enc := sproto.NewEncoder(server)
+		for {
+			time.Sleep(10 * time.Millisecond)
+			if enc.Encode(sproto.NewMap().Set("type", sproto.String("keep_alive"))) != nil {
+				return
+			}
+		}
+	})
+	c := newClient(conn, "sess")
+
+	start := time.Now()
+	_, err := c.ResumeUpload(testContext(t), "tok",
+		ResumeUploadSpec{ParentID: "p", Name: "big.bin", RootNodeID: 1, Size: int64(len(chunk)), Hash: "h"},
+		bytes.NewReader(chunk))
+	if !errors.Is(err, errKeepAliveFlood) {
+		t.Fatalf("ResumeUpload err = %v, want errKeepAliveFlood for a body stalled midway", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("a stalled body was waited on for %s, want the bare count's bound", elapsed)
 	}
 }
