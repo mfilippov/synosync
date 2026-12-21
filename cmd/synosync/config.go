@@ -185,7 +185,7 @@ var configKeys = []configKey{
 
 // intKey builds a whitelist entry for an int field addressed via field(c). The
 // scalar is parsed as a base-10 int; the whole config is re-validated before
-// persisting, so a range violation (e.g. workers outside [2,4]) is rejected there.
+// persisting, so a range violation (e.g. workers outside [2,8]) is rejected there.
 func intKey(name string, field func(*config.Config) *int) configKey {
 	return configKey{
 		name: name,

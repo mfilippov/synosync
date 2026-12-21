@@ -203,7 +203,7 @@ sproto carries one request/response per socket at a time, and `long_poll` holds 
 socket for up to 300 s. Hence several connections:
 
 - **Event connection** - dedicated; runs `long_poll`/`pull_event`.
-- **Worker pool** (N = 2-4 connections) - `download`/`upload`/`rename`/`remove`/
+- **Worker pool** (N = 2-8 connections, default 3) - `download`/`upload`/`rename`/`remove`/
   `list`. The official client sends deletes and copies in parallel, hence the
   pool.
 - Every connection is independent: TCP → `TEST_CONN` → `encrypt_channel` → TLS →

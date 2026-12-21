@@ -115,7 +115,7 @@ One section per package, including the bug history each rule encodes. `internal/
   full-DER `sha256:` compatibility, enforced via `VerifyConnection` so resumed
   handshakes are covered; `ErrPinMismatch`), `session.go` (`Session`, the
   single authenticated connect primitive; stdlib TLS 1.2 floor is intentional),
-  `pool.go` (event session + 2-4 workers over an injected
+  `pool.go` (event session + 2-8 workers over an injected
   `Connector`; `Acquire`/`Event`/`Replace`/`ReplaceEvent`; terminal pauses:
   `ErrPoolPaused` on 8193, `ErrPoolClientRejected` on 20481, reason exposed via
   `PauseReason`; per-streak reconnect logging and `Reconnecting()` for status).

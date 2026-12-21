@@ -43,7 +43,7 @@ const (
 // transport pool's clamp range.
 const (
 	workerMin = 2
-	workerMax = 4
+	workerMax = 8
 )
 
 // Lower bounds for the two limits whose too-small values are not merely unwise but

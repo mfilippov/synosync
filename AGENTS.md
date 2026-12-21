@@ -33,7 +33,7 @@ Detail and rationale: `docs/PACKAGES.md`.
 - `internal/sproto` - frame header, OOM-guarded `PStream` codec, `Conn` (TLS
   upgrade, pin hook), Legacy-TLV.
 - `internal/transport` - handshake, SPKI pinning, `Session`, `pool.go` (event
-  session + 2-4 workers, terminal pause on 8193/20481).
+  session + 2-8 workers, terminal pause on 8193/20481).
 - `internal/actions` - the typed action turn (capped reads, a mutate needs an
   errno, idle watchdog), sentinels, `List` → `(nodes, listed, err)`, streamed MD4
   transfers (`resume_upload` is WHOLE-FILE).

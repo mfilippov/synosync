@@ -31,7 +31,7 @@ import (
 // time, so an unbuffered connection costs roughly six socket reads per map
 // key/value pair - measured at ~4.6 bytes per read, half a million reads for a
 // 2.3 MB catalog page. 64 KiB collapses that page to a few dozen reads; the cost
-// is one buffer per pooled connection (an event session plus 2-4 workers).
+// is one buffer per pooled connection (an event session plus 2-8 workers).
 const connReadBuffer = 64 << 10
 
 // Conn wraps a net.Conn with sproto framing and an in-place TLS upgrade. It is

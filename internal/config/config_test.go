@@ -307,7 +307,7 @@ func TestLimitsValidate(t *testing.T) {
 	}{
 		{"valid", func(*Limits) {}, false},
 		{"workers below min", func(l *Limits) { l.Workers = 1 }, true},
-		{"workers above max", func(l *Limits) { l.Workers = 5 }, true},
+		{"workers above max", func(l *Limits) { l.Workers = workerMax + 1 }, true},
 		{"workers at min", func(l *Limits) { l.Workers = workerMin }, false},
 		{"workers at max", func(l *Limits) { l.Workers = workerMax }, false},
 		{"scan interval zero", func(l *Limits) { l.LocalScanInterval = 0 }, true},
