@@ -292,6 +292,9 @@ type Engine struct {
 	// drainPass counts drainQueue passes, so a streak entry can tell one pass's probe from
 	// the next and count at most one confirmation per pass. Guarded by stuckMu.
 	drainPass uint64
+	// absenceProbes caches a vanished fresh create's ancestor answers within one pass
+	// (absenceprobecache.go).
+	absenceProbes absenceProbeCache
 
 	// absenceStreaksPruned is the drain pass nodeAbsentConfirms was last swept in, so the
 	// over-cap eviction runs once per pass instead of once per probe (pruneAbsenceStreaksLocked).

@@ -76,6 +76,9 @@ type drainTiming struct {
 	stages [numDrainStages]stageStat
 	mu     sync.Mutex // serialises report, so one interval is logged once
 	since  time.Time  // start of the current interval; guarded by mu
+	// vanishedDropped counts uploads dropped because their source vanished (a local delete),
+	// logged as one figure per interval rather than one line per file.
+	vanishedDropped atomic.Int64
 }
 
 // begin starts a drain's first interval: samples and store writes left from before it (an idle
@@ -120,6 +123,7 @@ func (t *drainTiming) maybeReport(log *slog.Logger, st *store.Store, force bool)
 	}
 	window := now.Sub(t.since)
 	t.since = now
+	dropped := t.vanishedDropped.Swap(0)
 	if t.stages[stageApply].n.Load() == 0 {
 		for i := range t.stages {
 			t.stages[i].take()
@@ -149,6 +153,9 @@ func (t *drainTiming) maybeReport(log *slog.Logger, st *store.Store, force bool)
 				"store_tx_run", stageSummary(w.Count, w.Run, w.MaxRun),
 				"store_commit", stageSummary(w.Count, w.Commit, w.MaxCommit))
 		}
+	}
+	if dropped > 0 {
+		drain = append(drain, "vanished_uploads_dropped", dropped)
 	}
 	log.Info("engine: drain timing", drain...)
 	if len(upload) > 2 {

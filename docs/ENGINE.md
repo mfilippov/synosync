@@ -508,6 +508,12 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     before a deep chain (d+1 re-checks) completes. Running it ahead of FIFO is safe:
     it ran, so no predecessor was failing, and an overlapping successor has a
     higher seq. Renames, downloads and inbound ops stay with the main passes.
+  - `absenceprobecache.go` - a vanished FRESH create's walk reuses same-pass (5 s)
+    ANCESTOR listings and probes its siblings already asked, so a mass delete no longer
+    lists one directory per file. op.Path's own probes are always fresh (the sentinel
+    also reports a timeout); an answering probe (`clearAbsentProbe`) drops the path's
+    cached and in-flight answers; id-carrying ops bypass it (a stale listing could
+    misread "moved").
 
 ## queuerepair.go
 
