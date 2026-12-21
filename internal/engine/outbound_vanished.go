@@ -150,6 +150,11 @@ func (e *Engine) serverDivergedForVanishedUpload(ctx context.Context, op store.O
 					diverged = false
 					return nil
 				}
+				if errors.Is(cerr, errAbsenceInconclusive) {
+					// Keep the probe's own sentinel (the callers classify it) and say the absence is
+					// still being corroborated, so the drain re-checks it inside the span.
+					return fmt.Errorf("%w: %w", qerr, cerr)
+				}
 				return qerr
 			}
 			return qerr

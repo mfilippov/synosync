@@ -279,6 +279,15 @@ type Engine struct {
 	// stuckMu (the same lock as the other per-op executor bookkeeping, written from the drain
 	// goroutines) and in-memory only by design: a daemon restart re-earns the streak.
 	nodeAbsentConfirms map[string]absenceProbeStreak
+	// absenceRevisits holds the ops waiting for an absence re-check (absencerevisit.go), keyed by
+	// queue seq. Guarded by stuckMu.
+	absenceRevisits map[uint64]absenceRevisit
+	// lastAbsenceRevisit is when the last absence re-check pass ran; only the drain goroutine
+	// reads or writes it.
+	lastAbsenceRevisit time.Time
+	// inboundPaths caches the queued inbound ops' paths for directory deletes
+	// (outbound_removedir.go inboundQueuePaths).
+	inboundPaths inboundPathsIndex
 
 	// drainPass counts drainQueue passes, so a streak entry can tell one pass's probe from
 	// the next and count at most one confirmation per pass. Guarded by stuckMu.

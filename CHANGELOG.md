@@ -8,6 +8,10 @@ Notable changes to synosync. The format follows
 
 ### Fixed
 
+- After a large local delete, the uploads and removes of the vanished files now
+  settle: their absence on the server is re-checked within minutes instead of once
+  per (hours-long) queue pass, which could never confirm it. Removing a deleted
+  directory no longer re-reads the whole queue each time.
 - A large upload no longer fails on every attempt with "no reply after the keep-alive
   limit": keep-alives the server sends while it is still receiving the file no longer
   count toward the limit, and after the file is sent the client waits for the server

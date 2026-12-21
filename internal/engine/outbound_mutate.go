@@ -772,6 +772,12 @@ func (e *Engine) applyRemoveOut(ctx context.Context, op store.Op) error {
 			// pacing sentinel so the repeat is backed off rather than re-issued at full drain
 			// cadence for the whole corroboration window - the raw sentinel carries no streak code
 			// of its own. errors.Is(actions.ErrPathError) still holds for every existing classifier.
+			if errors.Is(cerr, errAbsenceInconclusive) {
+				// The absence is still gathering its probes: say so, so the drain re-checks it
+				// inside the span (absencerevisit.go) instead of once per queue pass.
+				return fmt.Errorf("%w: remove of %d/%q was answered with the path-error sentinel and its absence awaits corroboration: %w: %w",
+					errRemoveAbsenceUnproved, op.ViewID, op.Path, rerr, cerr)
+			}
 			return fmt.Errorf("%w: remove of %d/%q was answered with the path-error sentinel and the node's fate is not yet proved: %w",
 				errRemoveAbsenceUnproved, op.ViewID, op.Path, rerr)
 		}
@@ -1001,6 +1007,11 @@ func resolveServerNodeAbsence(ctx context.Context, pc outboundClient, memo absen
 			}
 			return true, false, nil
 		}
+		if errors.Is(err, actions.ErrPathError) {
+			// The parent path-errored and its own absence is not proved yet: that is an ancestor
+			// still gathering its corroborating probes, which the drain re-checks inside the span.
+			return false, false, fmt.Errorf("%w: %w", err, errAbsenceInconclusive)
+		}
 		return false, false, err
 	}
 	if !listed {
@@ -1116,8 +1127,8 @@ func absenceCorroboratedByNodeProbe(ctx context.Context, pc outboundClient, memo
 		}
 		if seen := memo.noteAbsentProbe(viewID, p); seen < absentNodeConfirmations {
 			return false, fmt.Errorf(
-				"engine: probe of %q answered with the path-error sentinel %d time(s), fewer than the %d agreeing probes an absence needs (28672 also reports a server-side timeout); absence inconclusive",
-				p, seen, absentNodeConfirmations)
+				"engine: probe of %q answered with the path-error sentinel %d time(s), fewer than the %d agreeing probes an absence needs (28672 also reports a server-side timeout); absence inconclusive: %w",
+				p, seen, absentNodeConfirmations, errAbsenceInconclusive)
 		}
 		// The sentinel repeated across drain passes: a timeout does not, a deleted node does.
 		// The streak is deliberately NOT cleared here. The ancestor walk corroborates several

@@ -30,6 +30,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/normpath"
@@ -496,24 +497,59 @@ func (e *Engine) verifyServerSubtreeAgrees(ctx context.Context, pc outboundClien
 //
 // A scan failure propagates so the caller leaves the delete unperformed rather than deciding
 // from an unread queue, exactly like every other unprovable input here.
+//
+// The inbound endpoints come from inboundQueuePaths, which re-reads the queue only when its
+// inbound part changed: every directory delete used to decode the whole queue, and a deleted
+// subtree with tens of thousands of directories behind a multi-million-op upload backlog made
+// that seconds per directory, under a worker lease.
 func (e *Engine) queuedInboundUnderPrefix(viewID uint64, dir string) (map[string]struct{}, error) {
+	paths, err := e.inboundQueuePaths(viewID)
+	if err != nil {
+		return nil, err
+	}
 	owed := make(map[string]struct{})
-	note := func(p string) {
-		if p != "" && underPrefix(dir, p) {
+	for _, p := range paths {
+		if underPrefix(dir, p) {
 			owed[normpath.Key(p)] = struct{}{}
 		}
 	}
-	if err := e.scanQueuedInView(viewID, "inbound ops under a directory", func(qo store.QueuedOp) error {
-		if qo.Direction != store.DirInbound {
-			return nil
-		}
-		note(qo.Path)
-		note(qo.NewPath)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
 	return owed, nil
+}
+
+// inboundPathsIndex caches, per view, the paths the queued inbound ops target (both endpoints of
+// a rename), stamped with the store's inbound-queue generation it was read at.
+type inboundPathsIndex struct {
+	mu     sync.Mutex
+	gen    uint64
+	valid  bool
+	byView map[uint64][]string
+}
+
+// inboundQueuePaths returns the paths queued inbound ops in viewID target. It serves the cache
+// while the store's inbound-queue generation is the one the cached snapshot carried: the store
+// advances it inside every transaction that adds or removes an inbound op, so an unchanged
+// reading means the committed inbound ops are exactly the cached ones - the set a fresh scan
+// would read now. Otherwise it reads a new snapshot, paths and generation from one transaction.
+func (e *Engine) inboundQueuePaths(viewID uint64) ([]string, error) {
+	ix := &e.inboundPaths
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.valid {
+		now, ok, err := e.store.InboundQueueGeneration()
+		if err != nil {
+			return nil, fmt.Errorf("engine: read inbound-queue generation in view %d: %w", viewID, err)
+		}
+		if ok && now == ix.gen {
+			return ix.byView[viewID], nil
+		}
+	}
+	gen, ok, byView, err := e.store.InboundQueuePaths()
+	if err != nil {
+		ix.valid = false
+		return nil, fmt.Errorf("engine: scan queued inbound ops under a directory in view %d: %w", viewID, err)
+	}
+	ix.byView, ix.gen, ix.valid = byView, gen, ok
+	return byView[viewID], nil
 }
 
 // underPrefix reports whether p lies at or strictly beneath dir, comparing fold keys so an NFD

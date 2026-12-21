@@ -235,6 +235,9 @@ func enqueueTx(tx *bolt.Tx, enc []byte) (uint64, error) {
 	if err := q.Put(encodeUint64(seq), enc); err != nil {
 		return 0, fmt.Errorf("store: enqueue %d: %w", seq, err)
 	}
+	if err := touchInboundTx(tx, enc); err != nil {
+		return 0, err
+	}
 	return seq, nil
 }
 
@@ -271,7 +274,13 @@ func (s *Store) Enqueue(op Op) (uint64, error) {
 // dispatcher confirm a processed op without racing its own concurrent drain.
 func (s *Store) Ack(seq uint64) error {
 	return s.update(func(tx *bolt.Tx) error {
-		if err := tx.Bucket(bucketQueue).Delete(encodeUint64(seq)); err != nil {
+		q := tx.Bucket(bucketQueue)
+		if raw := q.Get(encodeUint64(seq)); raw != nil {
+			if err := touchInboundTx(tx, raw); err != nil {
+				return err
+			}
+		}
+		if err := q.Delete(encodeUint64(seq)); err != nil {
 			return fmt.Errorf("store: ack %d: %w", seq, err)
 		}
 		return nil
@@ -472,6 +481,9 @@ func (s *Store) quarantineCorruptQueueRecords(corrupt []corruptQueueRecord) {
 				return nil
 			}
 			dropped = true
+			if err := touchInboundTx(tx, nil); err != nil {
+				return err
+			}
 			if _, err := recordDeadLetterTx(tx, enc); err != nil {
 				return err
 			}

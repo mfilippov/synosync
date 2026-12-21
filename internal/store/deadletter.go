@@ -133,6 +133,11 @@ func (s *Store) RecordDeadLetterAndAck(dl DeadLetter, ackSeq uint64, compensatio
 			return err
 		}
 		q := tx.Bucket(bucketQueue)
+		if raw := q.Get(encodeUint64(ackSeq)); raw != nil {
+			if err := touchInboundTx(tx, raw); err != nil {
+				return err
+			}
+		}
 		if err := q.Delete(encodeUint64(ackSeq)); err != nil {
 			return fmt.Errorf("store: ack dead-lettered %d: %w", ackSeq, err)
 		}
@@ -143,6 +148,9 @@ func (s *Store) RecordDeadLetterAndAck(dl DeadLetter, ackSeq uint64, compensatio
 			}
 			if err := q.Put(encodeUint64(n), compEnc); err != nil {
 				return fmt.Errorf("store: enqueue compensation %d: %w", n, err)
+			}
+			if err := touchInboundTx(tx, compEnc); err != nil {
+				return err
 			}
 		}
 		if trackEnc == nil {

@@ -259,6 +259,15 @@ func Open(path string) (*Store, error) {
 // so a crash leaves the database either untouched or fully cleared.
 func (s *Store) Reset() error {
 	return s.update(func(tx *bolt.Tx) error {
+		// The inbound-queue generation survives the reset, advanced: the queue it describes is
+		// dropped whole, and restarting the counter could repeat a reading a cache still holds.
+		var gen uint64
+		if meta := tx.Bucket(bucketMeta); meta != nil {
+			var ok bool
+			if gen, ok = readInboundGen(tx); !ok {
+				gen = uint64(time.Now().UnixNano())
+			}
+		}
 		for _, name := range allBuckets {
 			if tx.Bucket(name) != nil {
 				if err := tx.DeleteBucket(name); err != nil {
@@ -273,6 +282,9 @@ func (s *Store) Reset() error {
 		// recreated), so record the version directly rather than stepping migrations.
 		if err := tx.Bucket(bucketMeta).Put([]byte(schemaVersionKey), encodeUint64(CurrentSchemaVersion)); err != nil {
 			return fmt.Errorf("store: reset schema version: %w", err)
+		}
+		if err := tx.Bucket(bucketMeta).Put([]byte(inboundGenKey), encodeUint64(gen+1)); err != nil {
+			return fmt.Errorf("store: carry inbound-queue generation: %w", err)
 		}
 		return nil
 	})

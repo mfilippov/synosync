@@ -193,7 +193,10 @@ two live clients against a real DSM, and each is the reason a guard exists.
   `FileID` and `ServerHash` for every inbound create it has QUEUED but not applied, so
   a peer's brand-new file matches the identity and hash tests exactly like agreed
   content. The queue is the discriminator (`queuedInboundUnderPrefix`): a child a
-  queued INBOUND op still owes is divergence. That holds for the interleaving where
+  queued INBOUND op still owes is divergence. (The owed paths are cached against
+  the store's inbound-queue generation, a meta counter advanced in the SAME
+  transaction as every inbound queue write, so a cached set is exactly the committed
+  one; one whole-queue decode per directory delete was seconds under a backlog.) That holds for the interleaving where
   the local delete was scanned FIRST - the directory's own remove then holds the
   lower seq and serialises AHEAD of the child's op - and NOT for the reverse, where
   the peer's download was enqueued first and has already applied, leaving the child a

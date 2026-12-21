@@ -274,6 +274,7 @@ func (e *Engine) clearOpFailures(seq uint64) {
 	// converges and later wedges again is a new wedge and deserves the log lines again.
 	delete(e.opWarned, seq)
 	delete(e.opLastReason, seq)
+	delete(e.absenceRevisits, seq)
 }
 
 // carryDoom records that a doomed rename could not have its doom RESOLVED this pass (the
@@ -488,6 +489,17 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		}
 		err = e.drainBatch(ctx, ops, &blocked, &dead)
 		e.drainTiming.maybeReport(e.log, e.store, false)
+		if err == nil || !isTerminal(err) {
+			// Between windows, never inside one: the re-check opens its own drain pass.
+			if rerr := e.revisitAbsences(ctx); rerr != nil {
+				if isTerminal(rerr) {
+					return rerr
+				}
+				if firstErr == nil {
+					firstErr = rerr
+				}
+			}
+		}
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -1073,6 +1085,8 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 			// stuck counter so one that never converges surfaces in `status` instead of
 			// retrying invisibly forever.
 			e.noteOpFailure(qo, err)
+			// It RAN, so it may join the absence re-check (absencerevisit.go).
+			e.noteAbsenceRevisit(qo, err)
 			mu.Lock()
 			if firstErr == nil {
 				firstErr = err

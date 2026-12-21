@@ -1817,3 +1817,51 @@ func TestOutboundRemoveDirIDLessTargetReplacedByFileRefuses(t *testing.T) {
 	}
 	assertDirRemoveRefused(t, st, c, "tree")
 }
+
+// TestQueuedInboundUnderPrefixFollowsTheQueue pins the owed-paths cache: it answers the same set
+// a fresh queue scan would, picking up an inbound op enqueued after it was built and dropping one
+// acked since, while outbound traffic leaves it valid.
+func TestQueuedInboundUnderPrefixFollowsTheQueue(t *testing.T) {
+	e, st, _ := outboundEngine(t, &pushClient{}, "Photos", "root1")
+	owes := func(want ...string) {
+		t.Helper()
+		owed, err := e.queuedInboundUnderPrefix(7, "tree")
+		if err != nil {
+			t.Fatalf("queuedInboundUnderPrefix: %v", err)
+		}
+		if len(owed) != len(want) {
+			t.Fatalf("owed = %v, want %v", owed, want)
+		}
+		for _, p := range want {
+			if _, ok := owed[normpath.Key(p)]; !ok {
+				t.Fatalf("owed = %v, want %v", owed, want)
+			}
+		}
+	}
+	enqueue := func(op store.Op) uint64 {
+		t.Helper()
+		seq, err := st.Enqueue(op)
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		return seq
+	}
+	owes()
+	a := enqueue(store.Op{Type: store.OpDownload, Direction: store.DirInbound, ViewID: 7, Path: "tree/a.txt"})
+	owes("tree/a.txt")
+	enqueue(store.Op{Type: store.OpRename, Direction: store.DirInbound, ViewID: 7, Path: "elsewhere/x", NewPath: "tree/b.txt"})
+	owes("tree/a.txt", "tree/b.txt")
+	out := enqueue(store.Op{Type: store.OpUpload, Direction: store.DirOutbound, ViewID: 7, Path: "tree/c.txt"})
+	gen, _, _ := st.InboundQueueGeneration()
+	owes("tree/a.txt", "tree/b.txt")
+	if err := st.Ack(out); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if now, _, _ := st.InboundQueueGeneration(); now != gen {
+		t.Errorf("outbound traffic moved the inbound generation; the cache would rescan on every upload")
+	}
+	if err := st.Ack(a); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	owes("tree/b.txt")
+}

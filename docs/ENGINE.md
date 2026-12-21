@@ -499,6 +499,15 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     entries to hold a number would discard the oldest, which under a mass deletion is
     exactly the run that must survive. The `absenceMemo` seam is what the
     deliberately Engine-free provers take.
+  - `absencerevisit.go` - the absence RE-CHECK: a pass over a large queue lasts
+    hours, so an op's second probe landed past `absenceStreakMaxSpan` and a mass
+    delete's vanished uploads never converged. An outbound upload/remove that RAN
+    and failed with the proof still counting is re-run in its own drain pass between
+    windows, once due (`absenceRevisitAfter`); such passes are spaced
+    `absenceRevisitEvery`, or a settled ancestor verdict ages out (`absenceVerdictMaxAge`)
+    before a deep chain (d+1 re-checks) completes. Running it ahead of FIFO is safe:
+    it ran, so no predecessor was failing, and an overlapping successor has a
+    higher seq. Renames, downloads and inbound ops stay with the main passes.
 
 ## queuerepair.go
 

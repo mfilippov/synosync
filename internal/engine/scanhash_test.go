@@ -155,6 +155,14 @@ func TestScanViewParallelMatchesSerial(t *testing.T) {
 			body := bytes.Repeat([]byte{byte(i)}, (40-i)*16<<10)
 			writeFileWithMtime(t, filepath.Join(dir, fmt.Sprintf("f%02d.bin", i)), body, mtime)
 		}
+		// The two trees are built at different moments; pin the directories' mtimes too, or a
+		// second boundary between the builds makes the entries differ for no scan reason.
+		for i := 0; i < 4; i++ {
+			at := time.Unix(mtime, 0)
+			if err := os.Chtimes(filepath.Join(viewDir, fmt.Sprintf("d%d", i)), at, at); err != nil {
+				t.Fatalf("chtimes: %v", err)
+			}
+		}
 		hints, err := e.loadScanHints(viewID)
 		if err != nil {
 			t.Fatalf("loadScanHints: %v", err)
