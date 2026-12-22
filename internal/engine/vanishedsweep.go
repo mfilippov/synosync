@@ -98,7 +98,9 @@ func (e *Engine) maybeSweepVanished(ctx context.Context) error {
 // server; see the file comment for what it proves and what it leaves to the per-op path.
 func (e *Engine) sweepVanished(ctx context.Context) error {
 	start := e.now()
-	cands, capped, err := e.vanishedSweepCandidates(ctx)
+	var stats sweepStats
+	cands, capped, err := e.vanishedSweepCandidates(ctx, &stats)
+	scanned := len(cands)
 	if err != nil {
 		return fmt.Errorf("engine: vanished-create sweep: %w", err)
 	}
@@ -106,6 +108,9 @@ func (e *Engine) sweepVanished(ctx context.Context) error {
 		return err
 	}
 	if len(cands) == 0 {
+		e.log.Info("engine: vanished-create sweep found nothing to drop", "candidates", scanned,
+			"ops_scanned", stats.scanned, "uploads", stats.uploads, "not_create", stats.notCreate,
+			"ineligible_view", stats.ineligible, "behind_earlier_op", stats.overlapped, "left_out", stats.examples)
 		return nil
 	}
 	droppable, dirs, present, lerr := e.listVanishedParents(ctx, cands)
@@ -121,7 +126,9 @@ func (e *Engine) sweepVanished(ctx context.Context) error {
 		e.stuckMu.Unlock()
 	}
 	e.log.Info("engine: dropped queued uploads of never-uploaded files that are gone from disk",
-		"dropped", dropped, "candidates", len(cands), "dirs_listed", dirs, "still_on_server", present,
+		"dropped", dropped, "candidates", scanned, "source_gone", len(cands), "dirs_listed", dirs, "still_on_server", present,
+		"ops_scanned", stats.scanned, "uploads", stats.uploads, "not_create", stats.notCreate,
+		"ineligible_view", stats.ineligible, "behind_earlier_op", stats.overlapped, "left_out", stats.examples,
 		"elapsed", e.now().Sub(start).Round(time.Millisecond))
 	return err
 }
@@ -130,7 +137,19 @@ func (e *Engine) sweepVanished(ctx context.Context) error {
 // uploads no EARLIER op overlaps (same path, ancestor or descendant - the serialisation rule),
 // so acking them ahead of the drain changes no order the drain would observe. Paths are tracked
 // by hash: a collision only makes an op look overlapped, which keeps it on the per-op path.
-func (e *Engine) vanishedSweepCandidates(ctx context.Context) ([]sweepCandidate, bool, error) {
+// sweepStats counts what the candidate scan saw and why it left ops out, for the sweep's log line.
+type sweepStats struct {
+	scanned, uploads, notCreate, ineligible, overlapped int
+	examples                                            []string // a few left-out uploads, with why
+}
+
+func (s *sweepStats) example(why, p string) {
+	if len(s.examples) < 3 {
+		s.examples = append(s.examples, why+": "+p)
+	}
+}
+
+func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats) ([]sweepCandidate, bool, error) {
 	views, err := e.store.ListViews()
 	if err != nil {
 		return nil, false, err
@@ -158,13 +177,25 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context) ([]sweepCandidate,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if known && eligible[qo.ViewID] && freshCreateShape(qo.Op) {
+		stats.scanned++
+		isUpload := qo.Direction == store.DirOutbound && qo.Type == store.OpUpload
+		if isUpload {
+			stats.uploads++
+		}
+		switch {
+		case !isUpload:
+		case !known || !eligible[qo.ViewID]:
+			stats.ineligible++
+		case !freshCreateShape(qo.Op):
+			stats.notCreate++
+			stats.example(fmt.Sprintf("not a fresh create (file_id=%t base_synced=%t base_hash=%t)", qo.FileID != "", qo.BaseWasSynced, qo.BaseLocalHash != ""), qo.Path)
+		default:
 			k := keys[0]
-			overlapped := false
+			why := ""
 			if _, ok := prior[h(k)]; ok {
-				overlapped = true
+				why = "an earlier op on the same path"
 			} else if _, ok := priorDir[h(k)]; ok {
-				overlapped = true
+				why = "an earlier op beneath it"
 			} else {
 				for a := k; ; {
 					i := strings.LastIndex(a, sep)
@@ -173,26 +204,29 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context) ([]sweepCandidate,
 					}
 					a = a[:i]
 					if _, ok := prior[h(a)]; ok {
-						overlapped = true
+						why = "an earlier op on ancestor " + a
 						break
 					}
 				}
-				if _, ok := prior[h(sep)]; ok {
-					overlapped = true
+				if _, ok := prior[h(sep)]; ok && why == "" {
+					why = "an earlier op on the root"
 				}
 			}
-			if !overlapped {
-				parent := path.Dir(qo.Path)
-				if parent == "." || parent == "/" {
-					parent = viewRootPath
-				}
-				cands = append(cands, sweepCandidate{qo: qo, parent: parent})
-				if len(cands) >= vanishedSweepMaxOps {
-					// Later ops cannot overlap an EARLIER candidate in a way that matters (FIFO
-					// runs them after it), so the scan can stop here.
-					capped = true
-					return errSweepCapped
-				}
+			if why != "" {
+				stats.overlapped++
+				stats.example(why, qo.Path)
+				break
+			}
+			parent := path.Dir(qo.Path)
+			if parent == "." || parent == "/" {
+				parent = viewRootPath
+			}
+			cands = append(cands, sweepCandidate{qo: qo, parent: parent})
+			if len(cands) >= vanishedSweepMaxOps {
+				// Later ops cannot overlap an EARLIER candidate in a way that matters (FIFO
+				// runs them after it), so the scan can stop here.
+				capped = true
+				return errSweepCapped
 			}
 		}
 		for _, k := range keys {
