@@ -309,6 +309,9 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     lock wait, mutation and commit from `store.TakeWriteStats`) and "engine: upload
     timing" (each `applyUploadOut` turn) once a minute and at its end. Stages nest and
     overlap across workers, so compare sibling totals, not totals with the window.
+    What the server itself takes per action is a debug-level line, "actions: server turns"
+    (`actions.TurnTimer`): `in_flight` near `limits.workers` means the client waits for the
+    server, well below it that the client holds itself up.
 
 ## opbackoff.go
 

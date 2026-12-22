@@ -73,6 +73,8 @@ type Client struct {
 	// profileDigest is the digest the last long_poll reply carried, sent back on the next one
 	// (see LongPoll). Empty until the first reply.
 	profileDigest string
+	// turnTimer times the turns for the debug log; nil = off.
+	turnTimer *TurnTimer
 }
 
 // NewClient returns a Client that issues actions over sess, presenting session as
@@ -167,6 +169,7 @@ func (c *Client) doIdle(ctx context.Context, action string, params *sproto.Map, 
 	stop := netctx.Watch(ctx, c.conn.NetConn())
 	defer stop()
 	req := buildRequest(action, c.session, c.identity, params)
+	defer c.turnTimer.start(ctx, action)()
 	// The turn that POISONS the connection carries the ErrConnBroken sentinel too, not just the
 	// wrapped network error. Only the turns AFTER it used to match the sentinel (the c.broken
 	// refusal above), so the first mid-I/O failure - the one that actually broke the socket -
