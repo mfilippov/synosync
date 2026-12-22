@@ -17,6 +17,10 @@ Notable changes to synosync. The format follows
   of four requests per file - a deleted subtree of a million files takes minutes.
 - A folder deleted locally before its upload is no longer created on the server; its
   queued files are dropped with it in bulk.
+- A long queue no longer hides new changes until it ends: every few minutes the client
+  looks for local and remote changes and applies those independent of the queue first.
+- Dropping a deleted never-uploaded folder asks the server about the topmost missing
+  folder, not about every folder in it.
 - The log reports how many vanished uploads were dropped per minute instead of one
   warning per file; sibling files share answers about their parent folders.
 - A large upload no longer fails on every attempt with "no reply after the keep-alive

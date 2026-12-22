@@ -11,9 +11,9 @@ package engine
 // answers that with direct probes of every path, twice, in two passes a minute apart - four
 // server turns per file. A deleted subtree of a million never-uploaded files took a day of them.
 //
-// The sweep answers the same question per DIRECTORY instead: one listing of the parent
-// serves every queued vanished create beneath it, and the drops commit a few thousand per
-// transaction. The listing is taken as complete when it carries an enumeration, has fewer than
+// The sweep answers the same question per DIRECTORY instead, from the top down (vanishedproof.go):
+// one listing of a parent serves every queued vanished create in it, a directory the server never
+// held answers for its whole subtree, and the drops commit a few thousand per transaction. The listing is taken as complete when it carries an enumeration, has fewer than
 // vanishedSweepMaxChildren children (list was measured returning 10 000 children in one reply,
 // with no paging or truncation, INTEGRATION.md) and holds no nameless child. That is the
 // accepted assumption, and its cost if it is ever wrong is bounded: a deferred remote file at
@@ -40,10 +40,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/normpath"
 	"github.com/mfilippov/synosync/internal/store"
 )
@@ -57,6 +55,8 @@ const (
 	vanishedSweepMaxOps = 100_000
 	// vanishedSweepCommitEvery is how many drops one transaction commits.
 	vanishedSweepCommitEvery = 2_000
+	// vanishedSweepMinYield is how many drops make a capped sweep worth repeating at once.
+	vanishedSweepMinYield = 1_000
 	// vanishedSweepEvery spaces sweeps that found nothing more to do, so a queue whose vanished
 	// creates all need the per-op path is not rescanned every window.
 	vanishedSweepEvery = 10 * time.Minute
@@ -65,9 +65,10 @@ const (
 // vanishedSweepState is the sweep's trigger and pacing, guarded by stuckMu (wanted is set from
 // apply goroutines, the rest by the drain goroutine).
 type vanishedSweepState struct {
-	wanted bool      // a vanished fresh create reached the per-op path since the last sweep
-	again  bool      // the last sweep stopped at vanishedSweepMaxOps
-	last   time.Time // when the last sweep ran
+	wanted bool                         // a vanished fresh create reached the per-op path since the last sweep
+	again  bool                         // the last sweep stopped at vanishedSweepMaxOps
+	last   time.Time                    // when the last sweep ran
+	roots  map[serverDirKey]missingRoot // absent roots observed so far; drain goroutine only
 }
 
 // wantVanishedSweep records that a vanished fresh create reached the per-op path, so the next
@@ -85,20 +86,32 @@ type sweepCandidate struct {
 	deps   []uint64 // seqs of earlier candidate mkdirs above it: it is dropped only after they are
 }
 
-// maybeSweepVanished runs the sweep at a window boundary when it is wanted and due.
+// vanishedSweepDueLocked reports whether a sweep may run now. Callers hold stuckMu.
+func (e *Engine) vanishedSweepDueLocked(now time.Time) bool {
+	st := &e.vanishedSweep
+	return st.again || (st.wanted && (st.last.IsZero() || now.Sub(st.last) >= vanishedSweepEvery))
+}
+
+// maybeSweepVanished runs the sweep at a window boundary when it is wanted and due, and again for
+// as long as each one stops at its cap: one window of the per-op path between two sweeps cost
+// minutes on ops the next sweep would have dropped in bulk. The drain slice bounds the run.
 func (e *Engine) maybeSweepVanished(ctx context.Context) error {
-	now := e.now()
-	e.stuckMu.Lock()
-	st := e.vanishedSweep
-	due := st.again || (st.wanted && (st.last.IsZero() || now.Sub(st.last) >= vanishedSweepEvery))
-	if due {
-		e.vanishedSweep.wanted, e.vanishedSweep.again, e.vanishedSweep.last = false, false, now
+	for ctx.Err() == nil && !e.drainSliceSpent() {
+		now := e.now()
+		e.stuckMu.Lock()
+		due := e.vanishedSweepDueLocked(now)
+		if due {
+			e.vanishedSweep.wanted, e.vanishedSweep.again, e.vanishedSweep.last = false, false, now
+		}
+		e.stuckMu.Unlock()
+		if !due {
+			return nil
+		}
+		if err := e.sweepVanished(ctx); err != nil {
+			return err
+		}
 	}
-	e.stuckMu.Unlock()
-	if !due {
-		return nil
-	}
-	return e.sweepVanished(ctx)
+	return ctx.Err()
 }
 
 // sweepVanished drops the queued vanished fresh creates it can prove need nothing from the
@@ -120,20 +133,22 @@ func (e *Engine) sweepVanished(ctx context.Context) error {
 			"ineligible_view", stats.ineligible, "behind_earlier_op", stats.overlapped, "left_out", stats.examples)
 		return nil
 	}
-	droppable, dirs, present, lerr := e.listVanishedParents(ctx, cands)
+	droppable, proof, lerr := e.proveServerAbsence(ctx, cands)
 	dropped, err := e.dropVanishedCreates(ctx, droppable)
 	if err == nil {
 		err = lerr
 	}
-	if capped && dropped > 0 {
-		// More of the backlog lies past the cap, and this sweep made progress: run again at the
-		// next window. A capped sweep that dropped nothing waits its interval instead.
+	if capped && dropped >= vanishedSweepMinYield {
+		// More of the backlog lies past the cap, and this sweep made real progress: run again at
+		// once. A capped sweep stuck behind ops it cannot drop waits its interval instead, rather
+		// than re-reading the same prefix.
 		e.stuckMu.Lock()
 		e.vanishedSweep.again = true
 		e.stuckMu.Unlock()
 	}
 	e.log.Info("engine: dropped queued uploads of never-uploaded files that are gone from disk",
-		"dropped", dropped, "candidates", scanned, "source_gone", len(cands), "dirs_listed", dirs, "still_on_server", present,
+		"dropped", dropped, "candidates", scanned, "source_gone", len(cands), "dirs_listed", proof.lists, "still_on_server", proof.present,
+		"missing_roots", proof.roots, "unproved", proof.unproved,
 		"ops_scanned", stats.scanned, "uploads", stats.uploads, "not_create", stats.notCreate,
 		"ineligible_view", stats.ineligible, "behind_earlier_op", stats.overlapped, "left_out", stats.examples,
 		"elapsed", e.now().Sub(start).Round(time.Millisecond))
@@ -387,87 +402,6 @@ func (e *Engine) keepVanishedSources(ctx context.Context, cands []sweepCandidate
 	return kept, nil
 }
 
-// listVanishedParents lists each candidate's parent once, over the worker pool, and returns the
-// candidates whose leaf the complete listing does not hold, with how many directories it listed
-// and how many leaves it found still on the server.
-func (e *Engine) listVanishedParents(ctx context.Context, cands []sweepCandidate) ([]sweepCandidate, int, int, error) {
-	type dirKey struct {
-		view   uint64
-		parent string
-	}
-	byDir := make(map[dirKey][]sweepCandidate)
-	var order []dirKey
-	for _, c := range cands {
-		k := dirKey{c.qo.ViewID, c.parent}
-		if _, ok := byDir[k]; !ok {
-			order = append(order, k)
-		}
-		byDir[k] = append(byDir[k], c)
-	}
-	var (
-		mu        sync.Mutex
-		droppable []sweepCandidate
-		listed    int
-		present   int
-		terminal  error
-		wg        sync.WaitGroup
-	)
-	lctx, stop := context.WithCancel(ctx)
-	defer stop()
-	memo := &serverDirMemo{answers: make(map[serverDirKey]serverDirAnswer)}
-	work := make(chan dirKey)
-	workers := max(e.limits.Workers, 1)
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for k := range work {
-				names, absent, lerr := memo.listOrAbsent(lctx, e, k.view, k.parent)
-				if lerr != nil {
-					if !errors.Is(lerr, errIncompleteListing) && !errors.Is(lerr, actions.ErrPathError) {
-						// Not an answer about this directory: the connection, the session or the
-						// context is gone. Stop the sweep (the drain handles the error) rather than
-						// wait out a re-dial for every remaining directory.
-						mu.Lock()
-						if terminal == nil {
-							terminal = lerr
-						}
-						mu.Unlock()
-						stop()
-					}
-					continue
-				}
-				var drop []sweepCandidate
-				found := 0
-				for _, c := range byDir[k] {
-					if _, there := names[normpath.Key(path.Base(c.qo.Path))]; there && !absent {
-						found++
-						continue
-					}
-					drop = append(drop, c)
-				}
-				mu.Lock()
-				listed++
-				present += found
-				droppable = append(droppable, drop...)
-				mu.Unlock()
-			}
-		}()
-	}
-	for _, k := range order {
-		if lctx.Err() != nil {
-			break
-		}
-		work <- k
-	}
-	close(work)
-	wg.Wait()
-	if terminal == nil {
-		terminal = ctx.Err()
-	}
-	return droppable, listed, present, terminal
-}
-
 // completeListing lists dir and returns its children's folded names when the listing is one the
 // sweep trusts as complete (see the file comment), or the error that made it untrusted.
 func (e *Engine) completeListing(ctx context.Context, viewID int64, dir string) (map[string]struct{}, error) {
@@ -591,70 +525,6 @@ func (e *Engine) dropVanishedMkdir(qo store.QueuedOp) error {
 	return errDeadLettered
 }
 
-// serverDirKey and serverDirAnswer memoise, for one sweep, what the server said about a
-// directory: its complete listing, or that it is absent - proved by the complete listing of the
-// nearest ancestor that lists, which omits the next component down. A directory that path-errors
-// is the shape the vanished mkdirs leave behind, and its never-uploaded files are absent with it.
-type serverDirKey struct {
-	view uint64
-	dir  string
-}
-
-type serverDirAnswer struct {
-	names  map[string]struct{}
-	absent bool
-	err    error
-}
-
-type serverDirMemo struct {
-	mu      sync.Mutex
-	answers map[serverDirKey]serverDirAnswer
-}
-
-// listOrAbsent returns dir's complete listing, or absent=true when the server provably holds no
-// directory there (see serverDirAnswer); anything else is an error and proves nothing.
-func (m *serverDirMemo) listOrAbsent(ctx context.Context, e *Engine, view uint64, dir string) (map[string]struct{}, bool, error) {
-	k := serverDirKey{view, dir}
-	m.mu.Lock()
-	a, ok := m.answers[k]
-	m.mu.Unlock()
-	if ok {
-		return a.names, a.absent, a.err
-	}
-	a = m.resolve(ctx, e, view, dir)
-	if ctx.Err() == nil {
-		m.mu.Lock()
-		m.answers[k] = a
-		m.mu.Unlock()
-	}
-	return a.names, a.absent, a.err
-}
-
-func (m *serverDirMemo) resolve(ctx context.Context, e *Engine, view uint64, dir string) serverDirAnswer {
-	names, err := e.completeListing(ctx, int64(view), dir) // #nosec G115 -- a view_id is a non-negative identifier
-	if err == nil || !errors.Is(err, actions.ErrPathError) || dir == viewRootPath {
-		return serverDirAnswer{names: names, err: err}
-	}
-	parent := path.Dir(dir)
-	if parent == "." || parent == "/" {
-		parent = viewRootPath
-	}
-	pnames, pabsent, perr := m.listOrAbsent(ctx, e, view, parent)
-	switch {
-	case perr != nil && !errors.Is(perr, errIncompleteListing) && !errors.Is(perr, actions.ErrPathError):
-		return serverDirAnswer{err: perr} // the connection or the context, not an answer
-	case perr != nil:
-		return serverDirAnswer{err: err}
-	case pabsent:
-		return serverDirAnswer{absent: true}
-	}
-	if _, there := pnames[normpath.Key(path.Base(dir))]; there {
-		// The parent lists it, yet it path-errored: a timeout, not an absence.
-		return serverDirAnswer{err: err}
-	}
-	return serverDirAnswer{absent: true}
-}
-
 // errServerOccupied reports that the server holds a node where a vanished create was to go.
 var errServerOccupied = errors.New("engine: the server holds a node at the vanished create's path")
 
@@ -662,19 +532,14 @@ var errServerOccupied = errors.New("engine: the server holds a node at the vanis
 // parent itself is provably absent; errServerOccupied when the server holds something there, and
 // the listing's error when it proves nothing.
 func (e *Engine) serverHoldsNothingAt(ctx context.Context, viewID uint64, p string) error {
-	parent := path.Dir(p)
-	if parent == "." || parent == "/" {
-		parent = viewRootPath
-	}
-	memo := &serverDirMemo{answers: make(map[serverDirKey]serverDirAnswer)}
-	names, absent, err := memo.listOrAbsent(ctx, e, viewID, parent)
+	ans := newServerDirMemo(e).state(ctx, viewID, serverParent(p))
 	switch {
-	case err != nil:
-		return err
-	case absent:
+	case ans.err != nil:
+		return ans.err
+	case ans.absent():
 		return nil
 	}
-	if _, there := names[normpath.Key(path.Base(p))]; there {
+	if _, there := ans.names[normpath.Key(path.Base(p))]; there {
 		return errServerOccupied
 	}
 	return nil

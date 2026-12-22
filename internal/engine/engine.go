@@ -287,6 +287,11 @@ type Engine struct {
 	lastAbsenceRevisit time.Time
 	// vanishedSweep paces the vanished-create sweep (vanishedsweep.go).
 	vanishedSweep vanishedSweepState
+	// sweepSleep replaces the sweep's wait between two observations in tests; nil sleeps.
+	sweepSleep func(ctx context.Context, d time.Duration) error
+	// drainSlice is the current time slice of the queue drain and what an unfinished pass resumes
+	// from (drainslice.go); only the loop goroutine touches it.
+	drainSlice drainSliceState
 	// inboundPaths caches the queued inbound ops' paths for directory deletes
 	// (outbound_removedir.go inboundQueuePaths).
 	inboundPaths inboundPathsIndex

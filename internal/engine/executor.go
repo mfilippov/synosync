@@ -423,10 +423,14 @@ func (e *Engine) drainQueue(ctx context.Context) error {
 	// One pass = one round of retries for every queued op, which is the unit the absence
 	// corroboration counts its agreeing probes in (absencestreak.go): two path-errors inside
 	// ONE apply are one server condition observed twice, not the repetition a verdict rests on.
-	e.beginDrainPass()
+	// A pass spread over several slices (drainslice.go) is still one round.
+	resume := e.takeDrainResume()
+	if resume == nil || resume.newPass {
+		e.beginDrainPass()
+	}
 	e.drainTiming.begin(e.store)
 	before, beforeBytes, _ := e.progress.snapshot()
-	err := e.drainQueueWindows(ctx)
+	err := e.drainQueueWindows(ctx, resume)
 	e.drainTiming.maybeReport(e.log, e.store, true)
 	// One line per pass that MOVED something, so a long sync leaves a trail in the log an
 	// operator can read after the fact - not only in a `status` they had to be watching.
@@ -457,17 +461,37 @@ func (e *Engine) drainQueue(ctx context.Context) error {
 // a time, applies each window through drainBatch and advances the cursor past it. It is
 // split out so drainQueue has a single place to run the post-pass quarantine repair, on
 // every exit - including the early returns for a store read failure and a terminal error.
-func (e *Engine) drainQueueWindows(ctx context.Context) error {
+func (e *Engine) drainQueueWindows(ctx context.Context, resume *drainResume) error {
 	var (
-		afterSeq uint64
+		pass     drainResume // where the pass stands: its cursor, end and doom marks
 		firstErr error
 		blocked  blockedKeys
-		dead     deadOutputs
 	)
+	e.drainSlice.end = time.Time{}
+	if resume != nil {
+		var err error
+		if blocked, firstErr, err = e.resumeDrain(ctx, resume); err != nil {
+			return err
+		}
+		pass = *resume
+	}
+	e.startDrainSlice()
 	for {
 		// A streaming cold start hands over what its walk listed since the last window, so the
 		// pass transfers it without waiting for the walk to end (coldstartstream.go).
 		if e.coldIngest != nil && e.coldIngest() {
+			if len(pass.dead.keys)+len(pass.earlier) > 0 {
+				// Cut short with doom marks still owed to ops it has not reached.
+				if yerr := e.yieldDrain(pass); yerr != nil && firstErr == nil {
+					firstErr = yerr
+				}
+			}
+			return firstErr
+		}
+		if e.drainSliceSpent() || (pass.passEnd > 0 && pass.afterSeq >= pass.passEnd) {
+			if yerr := e.yieldDrain(pass); yerr != nil && firstErr == nil {
+				firstErr = yerr
+			}
 			return firstErr
 		}
 		// Read at most one window from the queue rather than the whole backlog: each
@@ -476,7 +500,7 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		// every pass, turning a large backlog into quadratic scanning and unbounded
 		// memory.
 		pageStart := time.Now()
-		ops, err := e.store.PendingOpsNFrom(afterSeq, e.limits.DrainBatch)
+		ops, err := e.store.PendingOpsNFrom(pass.afterSeq, e.limits.DrainBatch)
 		e.drainTiming.observeSince(stagePage, pageStart)
 		if err != nil {
 			if firstErr == nil {
@@ -484,10 +508,30 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 			}
 			return firstErr
 		}
+		if limit := pass.pageLimit(); limit > 0 {
+			for len(ops) > 0 && ops[len(ops)-1].Seq > limit {
+				ops = ops[:len(ops)-1]
+			}
+			if len(ops) == 0 {
+				pass.advance(limit) // nothing is left up to it
+				continue
+			}
+		}
 		if len(ops) == 0 {
 			return firstErr
 		}
-		err = e.drainBatch(ctx, ops, &blocked, &dead)
+		if e.sweepAhead(ops) {
+			if serr := e.maybeSweepVanished(ctx); serr != nil {
+				if isTerminal(serr) {
+					return serr
+				}
+				if firstErr == nil {
+					firstErr = serr
+				}
+			}
+			continue // read the window again: the sweep has likely emptied it
+		}
+		err = e.drainBatch(ctx, ops, &blocked, &pass.dead)
 		e.drainTiming.maybeReport(e.log, e.store, false)
 		if err == nil || !isTerminal(err) {
 			// Between windows, never inside one: the sweep acks ops ahead of the drain, and the
@@ -525,7 +569,7 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return firstErr
 		}
-		afterSeq = ops[len(ops)-1].Seq
+		pass.advance(ops[len(ops)-1].Seq)
 	}
 }
 

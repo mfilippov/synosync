@@ -560,3 +560,16 @@ func (s *Store) HasQueuedOps() (bool, error) {
 	}
 	return any, nil
 }
+
+// LastQueuedSeq returns the newest queued op's sequence, or 0 when the queue is empty. Later ops
+// always sort after it: sequences are never reused.
+func (s *Store) LastQueuedSeq() (uint64, error) {
+	var seq uint64
+	err := s.view(func(tx *bolt.Tx) error {
+		if k, _ := tx.Bucket(bucketQueue).Cursor().Last(); len(k) == 8 {
+			seq = decodeUint64(k)
+		}
+		return nil
+	})
+	return seq, err
+}

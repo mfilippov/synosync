@@ -515,19 +515,34 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     cached and in-flight answers; id-carrying ops bypass it (a stale listing could
     misread "moved").
   - `vanishedsweep.go` - drops queued uploads of never-uploaded files gone from disk in
-    bulk: one parent listing per directory instead of four probes per file, a few thousand
-    acks per transaction. ACCEPTED ASSUMPTION, scoped to this case: a listing that is
+    bulk, a few thousand acks per transaction, and before the per-op path meets a window of
+    them (`sweepAhead`). ACCEPTED ASSUMPTION, scoped to this case: a listing that is
     evidenced, under 10 000 children (measured whole) and has no nameless child is complete;
     if ever wrong, a deferred remote create stays on the server and is only missing locally
     until a cold start. Only `uploadIsCreate` ops of synced writable views with their own
     pending baseline, no earlier overlapping op (FIFO), and a proven-gone source.
     Fresh mkdirs of gone directories join it (their files wait behind them in FIFO); a file is
-    dropped only after every candidate mkdir above it, in seq order. A parent that path-errors
-    is absent when the nearest listed ancestor omits it (it listing the child = a timeout).
+    dropped only after every candidate mkdir above it, in seq order.
+    `vanishedproof.go` proves the server side from the TOP down: a directory its parent's
+    listing omits answers for its whole subtree with no turn of its own (bottom-up cost one
+    failing listing per absent directory, 86 000 for one tree). The topmost missing one is
+    therefore observed twice, by listing AND by path, a minute apart.
     `applyMkdirOut` likewise drops a fresh mkdir whose local dir is gone once the parent
     listing shows the path free - before, it CREATED the deleted dir on the server, which is
     what sent every file beneath to per-op probes. An occupied path or an unproving listing
     (>10 000 children) takes the ordinary mkdir path, never a wait.
+
+## drainslice.go
+
+  - `drainslice.go` - a pass over the queue runs in slices of 5 minutes (or 9x what the last
+    scan+pull took); between them the loop scans and pulls events WITHOUT the long poll.
+    Before, a backlog of hours hid every new local and remote change until it ended. A
+    resumed pass keeps its cursor, fixed end and dead marks; its blocked keys are re-read
+    from the queue (everything still queued below the cursor). The FRESH lane runs ops
+    enqueued since the yield ahead of the backlog, except those an older op overlaps by path,
+    by the node's indexed path or by file id, or that follow a held one. Not coalesced on
+    purpose: a mass delete stays one verified `remove` per node, because one recursive
+    `remove` of a subtree would take a peer's file created after the check.
 
 ## queuerepair.go
 
@@ -655,8 +670,8 @@ every 15 min, so an outage of hours shows whether the loop is alive.
 
 ## loop.go
 
-  - `loop.go` - `Run(ctx)`: cold starts → throttled `localScan` → drain →
-    long-poll → `syncView` backlog pagination → drain, plus watcher lifecycle and
+  - `loop.go` - `Run(ctx)`: cold starts → throttled `localScan` → drain
+    (sliced, `drainslice.go`) → long-poll → `syncView` backlog pagination → drain, plus watcher lifecycle and
     the wake seam. A wake cancels the in-flight long-poll only every OTHER time
     (`pollDeferWake`), so continuous local churn cannot starve inbound; the
     deferring poll still consumes the wake and asks for a `fairnessPollTimeout`

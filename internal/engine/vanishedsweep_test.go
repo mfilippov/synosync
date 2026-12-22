@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/store"
@@ -34,8 +37,33 @@ func sweepEngine(t *testing.T, c *pushClient) (*Engine, *store.Store) {
 	t.Helper()
 	e, st, _ := outboundEngine(t, c, "Photos", "root1")
 	e.log = discardLogger()
-	stubClock(e)
+	advance := stubClock(e)
+	e.sweepSleep = func(_ context.Context, d time.Duration) error { advance(d); return nil }
+	listAncestors(c)
 	return e, st
+}
+
+// listAncestors makes every directory the client scripts an answer for appear in its parent's
+// listing, up to the view root, as the server that holds it would. A directory scripted to
+// path-error is not added itself: absent is the test's to say.
+func listAncestors(c *pushClient) {
+	if c.listResult == nil {
+		c.listResult = make(map[string][]actions.Node)
+	}
+	var dirs []string
+	for d := range c.listResult {
+		if d != viewRootPath {
+			dirs = append(dirs, d)
+		}
+	}
+	for _, d := range dirs {
+		for ; d != viewRootPath; d = serverParent(d) {
+			up, leaf := serverParent(d), path.Base(d)
+			if !slices.ContainsFunc(c.listResult[up], func(n actions.Node) bool { return n.Name == leaf }) {
+				c.listResult[up] = append(c.listResult[up], actions.Node{Name: leaf, FileID: "id-" + d, IsDir: true})
+			}
+		}
+	}
 }
 
 // TestSweepDropsVanishedFreshCreatesInBulk pins the fix: a deleted subtree of never-uploaded
@@ -213,20 +241,22 @@ func TestVanishedMkdirIsNotCreatedOnTheServer(t *testing.T) {
 // nearest ancestor the server holds, which omits the directory.
 func TestSweepDropsAVanishedMkdirWithItsFiles(t *testing.T) {
 	c := &pushClient{
-		listErrByPath: map[string]error{"a/b": actions.ErrPathError},
-		listResult:    map[string][]actions.Node{"a": {{Name: "other", FileID: "o"}}},
+		queryNodeErrByPath: map[string]error{"a/b": actions.ErrPathError},
+		listErrByPath:      map[string]error{"a/b": actions.ErrPathError},
+		listResult:         map[string][]actions.Node{"a": {{Name: "other", FileID: "o"}}},
 	}
 	e, st := sweepEngine(t, c)
 	seedFreshMkdir(t, st, "a/b")
-	seedFreshCreates(t, st, "a/b", 5)
+	seedFreshCreates(t, st, "a/b/deep/er", missingRootWaitMin)
 	if err := e.sweepVanished(context.Background()); err != nil {
 		t.Fatalf("sweepVanished: %v", err)
 	}
 	if left := queued(t, st); left != 0 {
 		t.Fatalf("%d ops left; want the vanished mkdir and its files all dropped", left)
 	}
-	if len(c.mkdirs) != 0 || len(c.queryNodeCalls) != 0 {
-		t.Errorf("asked the server %d mkdirs and %d probes; want none", len(c.mkdirs), len(c.queryNodeCalls))
+	if len(c.mkdirs) != 0 || len(c.queryNodeCalls) != 2 || len(c.listCalls) != 4 {
+		t.Errorf("asked %d mkdirs, %d probes, lists %v; want the missing root observed twice, from the view root down, and nothing beneath it",
+			len(c.mkdirs), len(c.queryNodeCalls), c.listCalls)
 	}
 }
 
@@ -292,5 +322,116 @@ func TestVanishedMkdirUnderAHugeParentTakesTheOrdinaryPath(t *testing.T) {
 	_ = e.drainQueue(context.Background())
 	if len(c.mkdirs) != 1 {
 		t.Fatalf("mkdir calls = %d; want the ordinary path when the listing proves nothing", len(c.mkdirs))
+	}
+}
+
+// TestSweepDoesNotTrustOneObservationOfAMissingRoot pins the corroboration of the one answer that
+// drops a whole subtree: a topmost missing directory whose own path answers - at once, or only on
+// the second look - keeps every op beneath it, and so does one there was no second look at.
+func TestSweepDoesNotTrustOneObservationOfAMissingRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    int
+		hook func(p string, calls int) (actions.Node, error, bool)
+	}{
+		{name: "the path answers although the listing omits it", n: missingRootWaitMin,
+			hook: func(string, int) (actions.Node, error, bool) {
+				return actions.Node{FileID: "d", IsDir: true}, nil, true
+			}},
+		{name: "the path answers on the second look", n: missingRootWaitMin,
+			hook: func(_ string, calls int) (actions.Node, error, bool) {
+				if calls == 1 {
+					return actions.Node{}, actions.ErrPathError, true
+				}
+				return actions.Node{FileID: "d", IsDir: true}, nil, true
+			}},
+		{name: "too few ops to wait for a second look", n: 3,
+			hook: func(string, int) (actions.Node, error, bool) { return actions.Node{}, actions.ErrPathError, true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &pushClient{listResult: map[string][]actions.Node{"a": {}}, queryNodeHook: tc.hook}
+			e, st := sweepEngine(t, c)
+			seedFreshCreates(t, st, "a/b/c", tc.n)
+			if err := e.sweepVanished(context.Background()); err != nil {
+				t.Fatalf("sweepVanished: %v", err)
+			}
+			if left := queued(t, st); left != tc.n {
+				t.Fatalf("%d of %d ops left; want all kept", left, tc.n)
+			}
+		})
+	}
+}
+
+// TestSweepRunsAheadOfTheFirstWindow pins the order: a window that opens on a mass local delete is
+// swept before the per-op path spends server turns on any of its files.
+func TestSweepRunsAheadOfTheFirstWindow(t *testing.T) {
+	c := &pushClient{listResult: map[string][]actions.Node{"a/b": {}}}
+	e, st := sweepEngine(t, c)
+	seedFreshCreates(t, st, "a/b", 2*vanishedPeek)
+	if err := e.drainQueue(context.Background()); err != nil {
+		t.Fatalf("drainQueue: %v", err)
+	}
+	if left := queued(t, st); left != 0 || len(c.queryNodeCalls) != 0 {
+		t.Fatalf("%d ops left after %d per-file probes; want none of either", left, len(c.queryNodeCalls))
+	}
+}
+
+// TestSweepObservationsAreSpaced pins that the second look comes no sooner than the corroboration
+// floor, and that a later sweep within the span does not wait again.
+func TestSweepObservationsAreSpaced(t *testing.T) {
+	c := &pushClient{
+		listResult:         map[string][]actions.Node{"a": {}},
+		queryNodeErrByPath: map[string]error{"a/b": actions.ErrPathError},
+	}
+	e, st := sweepEngine(t, c)
+	var waits []time.Duration
+	sleep := e.sweepSleep
+	e.sweepSleep = func(ctx context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return sleep(ctx, d)
+	}
+	for range 2 {
+		seedFreshCreates(t, st, "a/b/c", missingRootWaitMin)
+		if err := e.sweepVanished(context.Background()); err != nil {
+			t.Fatalf("sweepVanished: %v", err)
+		}
+		if left := queued(t, st); left != 0 {
+			t.Fatalf("%d ops left; want none", left)
+		}
+	}
+	if len(waits) != 1 || waits[0] < absenceStreakMinAge {
+		t.Fatalf("waits = %v; want one of at least %v", waits, absenceStreakMinAge)
+	}
+}
+
+// TestSweepForgetsARootSeenPresent pins that an observation does not outlive its refutation: a
+// directory listed as present between two sweeps starts over when it goes missing again.
+func TestSweepForgetsARootSeenPresent(t *testing.T) {
+	c := &pushClient{
+		listResult:         map[string][]actions.Node{"a": {}},
+		queryNodeErrByPath: map[string]error{"a/b": actions.ErrPathError},
+	}
+	e, st := sweepEngine(t, c)
+	at := e.now()
+	e.now = func() time.Time { return at }
+	seedFreshCreates(t, st, "a/b", 3)
+	sweep := func(after time.Duration, siblings ...actions.Node) int {
+		t.Helper()
+		at = at.Add(after)
+		c.listResult["a"] = siblings
+		if err := e.sweepVanished(context.Background()); err != nil {
+			t.Fatalf("sweepVanished: %v", err)
+		}
+		return queued(t, st)
+	}
+	b := actions.Node{Name: "b", FileID: "d", IsDir: true}
+	c.listResult["a/b"] = []actions.Node{{Name: "f000.txt"}, {Name: "f001.txt"}, {Name: "f002.txt"}}
+	for i, left := range []int{sweep(0), sweep(time.Minute, b), sweep(time.Minute)} {
+		if left != 3 {
+			t.Fatalf("sweep %d dropped ops: %d left", i, left)
+		}
+	}
+	if left := sweep(2 * time.Minute); left != 0 {
+		t.Fatalf("%d ops left after two agreeing observations", left)
 	}
 }
