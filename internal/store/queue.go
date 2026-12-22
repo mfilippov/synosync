@@ -273,18 +273,21 @@ func (s *Store) Enqueue(op Op) (uint64, error) {
 // absent seq is a no-op, matching bbolt's Delete semantics; this lets the
 // dispatcher confirm a processed op without racing its own concurrent drain.
 func (s *Store) Ack(seq uint64) error {
-	return s.update(func(tx *bolt.Tx) error {
-		q := tx.Bucket(bucketQueue)
-		if raw := q.Get(encodeUint64(seq)); raw != nil {
-			if err := touchInboundTx(tx, raw); err != nil {
-				return err
-			}
+	return s.update(func(tx *bolt.Tx) error { return ackTx(tx, seq) })
+}
+
+// ackTx is Ack's body, shared with SettleRemove.
+func ackTx(tx *bolt.Tx, seq uint64) error {
+	q := tx.Bucket(bucketQueue)
+	if raw := q.Get(encodeUint64(seq)); raw != nil {
+		if err := touchInboundTx(tx, raw); err != nil {
+			return err
 		}
-		if err := q.Delete(encodeUint64(seq)); err != nil {
-			return fmt.Errorf("store: ack %d: %w", seq, err)
-		}
-		return nil
-	})
+	}
+	if err := q.Delete(encodeUint64(seq)); err != nil {
+		return fmt.Errorf("store: ack %d: %w", seq, err)
+	}
+	return nil
 }
 
 // PendingLen returns the number of operations currently queued.

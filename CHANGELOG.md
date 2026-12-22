@@ -38,6 +38,10 @@ Notable changes to synosync. The format follows
   records that can be in conflict.
 - A queue drain logs where its time goes once a minute: scheduling waits, each upload
   turn (probe, read, send, commit, ack) and the database's write costs.
+- A mass delete no longer waits for two database commits per file: removes finishing
+  together share one.
+- With `log_level` set to debug, the log reports once a minute how long the server takes
+  per request type.
 
 ## [0.1.2] - 2026-12-17
 

@@ -143,7 +143,12 @@ func (e *Engine) applyOutbound(ctx context.Context, qo store.QueuedOp) error {
 		return e.classifyOutboundFailure(ctx, qo, err)
 	}
 	ackStart := time.Now()
-	if err := e.store.Ack(qo.Seq); err != nil {
+	if op.Type == store.OpRemove {
+		err = e.store.SettleRemove(op.ViewID, op.Path, qo.Seq)
+	} else {
+		err = e.store.Ack(qo.Seq)
+	}
+	if err != nil {
 		return fmt.Errorf("engine: ack outbound %d: %w", qo.Seq, err)
 	}
 	if op.Type == store.OpUpload {

@@ -107,6 +107,8 @@ type Store struct {
 	// batch guards against a Batch closure reaching back for a *Store method, which
 	// deadlocks bolt's writer lock with no timeout and no diagnosis (reentrancy.go).
 	batch batchOwner
+	// settles shares one commit between removes finishing together (settle.go).
+	settles settleGroup
 	// logger is the sink the store's best-effort corruption diagnostics (the
 	// ListViews/ListConflicts/ListDeadLetters corrupt-record skips and the
 	// queue-quarantine Warns) route through, installed via SetLogger. Nil selects

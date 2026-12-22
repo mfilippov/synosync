@@ -866,10 +866,7 @@ func (e *Engine) applyRemoveOut(ctx context.Context, op store.Op) error {
 		e.log.Warn("engine: outbound remove target path is held by a different server node; dropping the stale delete",
 			"view", op.ViewID, "path", op.Path, "file_id", op.FileID)
 	}
-	if err := e.store.DeleteBaseline(op.ViewID, op.Path); err != nil {
-		return fmt.Errorf("engine: drop removed baseline %d/%q: %w", op.ViewID, op.Path, err)
-	}
-	return nil
+	return nil // applyOutbound drops the baseline together with the ack (SettleRemove)
 }
 
 // The divergence base and the recorded kind an outbound remove's preconditions read both come

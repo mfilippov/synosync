@@ -276,6 +276,11 @@ blocking on the writer lock is correct for them. A nested READ is guarded too,
 and is the more dangerous half: it only deadlocks when the batch's commit has to
 remap a grown file, so it survives testing and surfaces under load.
 
+`Store.SettleRemove` (`settle.go`) is the other way to share a commit: finished removes
+arrive one by one from parallel workers, so the calls that come in during one commit form
+the next. Each drops its baseline and acks its op in one transaction and returns only once
+that is durable. Two commits of 4.3 ms per remove had capped a mass delete at ~115/s.
+
 
 ## `internal/fsutil`
 
