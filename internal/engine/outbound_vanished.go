@@ -34,6 +34,10 @@ import (
 // dropped. An inconclusive probe (a transient/timeout) leaves the op queued to retry.
 func (e *Engine) handleVanishedUpload(ctx context.Context, qo store.QueuedOp) error {
 	op := qo.Op
+	if op.FileID == "" {
+		// Its never-uploaded siblings, if any, are cheaper to settle in bulk (vanishedsweep.go).
+		e.wantVanishedSweep()
+	}
 	diverged, err := e.serverDivergedForVanishedUpload(ctx, op)
 	if err != nil {
 		// Inconclusive (a timeout or a broken connection re-dialed by WithWorker): leave the op

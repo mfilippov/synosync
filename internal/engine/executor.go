@@ -490,7 +490,16 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		err = e.drainBatch(ctx, ops, &blocked, &dead)
 		e.drainTiming.maybeReport(e.log, e.store, false)
 		if err == nil || !isTerminal(err) {
-			// Between windows, never inside one: the re-check opens its own drain pass.
+			// Between windows, never inside one: the sweep acks ops ahead of the drain, and the
+			// re-check opens its own drain pass.
+			if serr := e.maybeSweepVanished(ctx); serr != nil {
+				if isTerminal(serr) {
+					return serr
+				}
+				if firstErr == nil {
+					firstErr = serr
+				}
+			}
 			if rerr := e.revisitAbsences(ctx); rerr != nil {
 				if isTerminal(rerr) {
 					return rerr

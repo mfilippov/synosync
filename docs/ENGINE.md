@@ -514,6 +514,13 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     also reports a timeout); an answering probe (`clearAbsentProbe`) drops the path's
     cached and in-flight answers; id-carrying ops bypass it (a stale listing could
     misread "moved").
+  - `vanishedsweep.go` - drops queued uploads of never-uploaded files gone from disk in
+    bulk: one parent listing per directory instead of four probes per file, a few thousand
+    acks per transaction. ACCEPTED ASSUMPTION, scoped to this case: a listing that is
+    evidenced, under 10 000 children (measured whole) and has no nameless child is complete;
+    if ever wrong, a deferred remote create stays on the server and is only missing locally
+    until a cold start. Only `uploadIsCreate` ops of synced writable views with their own
+    pending baseline, no earlier overlapping op (FIFO), and a proven-gone source.
 
 ## queuerepair.go
 

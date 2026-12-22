@@ -30,7 +30,7 @@ func seedVanishedSiblings(t *testing.T, dir string, n int) (*Engine, *store.Stor
 		if err := st.PutBaseline(7, p, store.Baseline{FileType: "file", LocalHash: "h", LocalSize: 1, State: store.StatePending}); err != nil {
 			t.Fatalf("seed baseline: %v", err)
 		}
-		if _, err := st.Enqueue(store.Op{Type: store.OpUpload, Direction: store.DirOutbound, ViewID: 7, Path: p, LocalHash: "h", LocalSize: 1}); err != nil {
+		if _, err := st.Enqueue(store.Op{Type: store.OpUpload, Direction: store.DirOutbound, ViewID: 7, Path: p, LocalHash: "h", LocalSize: 1, BaseWasSynced: true}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}
 	}

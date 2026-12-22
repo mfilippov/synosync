@@ -30,6 +30,9 @@ func seedVanishedCreate(t *testing.T) (*Engine, *store.Store, func(time.Duration
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpUpload, Direction: store.DirOutbound, ViewID: 7, Path: "gone.txt",
 		LocalHash: "h1", LocalSize: 5, LocalMTime: 100,
+		// A synced base keeps it on the per-op path: the bulk sweep (vanishedsweep.go) takes
+		// only fresh creates, and this fixture exercises the re-check itself.
+		BaseWasSynced: true,
 	}); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -199,7 +202,7 @@ func seedDeepVanishedCreate(t *testing.T, depth int) (*Engine, *store.Store, fun
 	if err := st.PutBaseline(7, file, store.Baseline{FileType: "file", LocalHash: "h1", LocalSize: 5, State: store.StatePending}); err != nil {
 		t.Fatalf("seed baseline: %v", err)
 	}
-	if _, err := st.Enqueue(store.Op{Type: store.OpUpload, Direction: store.DirOutbound, ViewID: 7, Path: file, LocalHash: "h1", LocalSize: 5}); err != nil {
+	if _, err := st.Enqueue(store.Op{Type: store.OpUpload, Direction: store.DirOutbound, ViewID: 7, Path: file, LocalHash: "h1", LocalSize: 5, BaseWasSynced: true}); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	return e, st, advance

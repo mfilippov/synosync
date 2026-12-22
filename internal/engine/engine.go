@@ -285,6 +285,8 @@ type Engine struct {
 	// lastAbsenceRevisit is when the last absence re-check pass ran; only the drain goroutine
 	// reads or writes it.
 	lastAbsenceRevisit time.Time
+	// vanishedSweep paces the vanished-create sweep (vanishedsweep.go).
+	vanishedSweep vanishedSweepState
 	// inboundPaths caches the queued inbound ops' paths for directory deletes
 	// (outbound_removedir.go inboundQueuePaths).
 	inboundPaths inboundPathsIndex

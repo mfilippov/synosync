@@ -148,3 +148,40 @@ func TestBatchMoveBaselineKeepsTheIndexGuards(t *testing.T) {
 		t.Errorf("byid points at %q, want the destination", p)
 	}
 }
+
+// TestBatchAckIfMatchAcksOnlyTheDecidedOp pins the snapshot guard: the op is acked while the
+// record still matches what the caller decided on, and left alone once it is gone or differs.
+func TestBatchAckIfMatchAcksOnlyTheDecidedOp(t *testing.T) {
+	s, _ := openTemp(t)
+	op := Op{Type: OpUpload, Direction: DirOutbound, ViewID: 1, Path: "a.txt", LocalHash: "h1"}
+	seq, err := s.Enqueue(op)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	other := op
+	other.LocalHash = "h2"
+	for _, tc := range []struct {
+		name string
+		want Op
+		ok   bool
+	}{
+		{"a different op at the seq", other, false},
+		{"the decided op", op, true},
+		{"an already-acked seq", op, false},
+	} {
+		var acked bool
+		if err := s.Batch(func(b *Batch) error {
+			var aerr error
+			acked, aerr = b.AckIfMatch(seq, tc.want)
+			return aerr
+		}); err != nil {
+			t.Fatalf("%s: Batch: %v", tc.name, err)
+		}
+		if acked != tc.ok {
+			t.Errorf("%s: acked = %v, want %v", tc.name, acked, tc.ok)
+		}
+	}
+	if n, _ := s.PendingLen(); n != 0 {
+		t.Errorf("queue holds %d ops, want the decided one acked", n)
+	}
+}

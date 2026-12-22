@@ -12,9 +12,11 @@ Notable changes to synosync. The format follows
   settle: their absence on the server is re-checked within minutes instead of once
   per (hours-long) queue pass, which could never confirm it. Removing a deleted
   directory no longer re-reads the whole queue each time.
-- Settling a large local delete asks the server far less: sibling files share the
-  answers about their missing parent folders, and the log reports how many vanished
-  uploads were dropped per minute instead of one warning per file.
+- Queued uploads of files that were never uploaded and are now deleted locally are
+  dropped in bulk: one listing per folder confirms nothing waits on the server, instead
+  of four requests per file - a deleted subtree of a million files takes minutes.
+- The log reports how many vanished uploads were dropped per minute instead of one
+  warning per file; sibling files share answers about their parent folders.
 - A large upload no longer fails on every attempt with "no reply after the keep-alive
   limit": keep-alives the server sends while it is still receiving the file no longer
   count toward the limit, and after the file is sent the client waits for the server
