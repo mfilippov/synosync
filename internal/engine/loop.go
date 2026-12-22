@@ -764,7 +764,7 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 // numWorkers=2 can deadlock - so the single trailing drain below applies everything the
 // pagination loop enqueued, with the same tolerate-and-continue handling as before.
 func (e *Engine) syncView(ctx context.Context, viewID uint64) error {
-	if err := e.pullView(ctx, viewID); err != nil {
+	if err := e.pullView(ctx, viewID, time.Time{}); err != nil {
 		return err
 	}
 	if e.drainOwed() {
@@ -788,8 +788,9 @@ func (e *Engine) syncView(ctx context.Context, viewID uint64) error {
 }
 
 // pullView pulls a view's pending events into the durable queue, page by page, under one worker
-// lease; syncView documents the pagination.
-func (e *Engine) pullView(ctx context.Context, viewID uint64) error {
+// lease; syncView documents the pagination. A non-zero until stops it at the first page boundary
+// past that time: the cursor is committed per page, so the next pull goes on from there.
+func (e *Engine) pullView(ctx context.Context, viewID uint64, until time.Time) error {
 	cursor, err := e.cursor(viewID)
 	if err != nil {
 		return err
@@ -867,6 +868,11 @@ func (e *Engine) pullView(ctx context.Context, viewID uint64) error {
 			}
 			cursor = prospective
 			pages++
+			if !until.IsZero() && !e.now().Before(until) {
+				e.log.Info("engine: the event backlog is longer than this pull; continuing after the next slice",
+					"view", viewID, "cursor", cursor, "pages", pages)
+				return nil
+			}
 			if pages >= e.syncViewMaxPages {
 				// The cursor was durably committed page-by-page above, so returning here bounds
 				// wall-clock per lease without losing progress: the next cycle's syncView

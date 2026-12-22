@@ -534,8 +534,9 @@ every 15 min, so an outage of hours shows whether the loop is alive.
 
 ## drainslice.go
 
-  - `drainslice.go` - a pass over the queue runs in slices of 5 minutes (or 9x what the last
-    scan+pull took); between them the loop scans and pulls events WITHOUT the long poll.
+  - `drainslice.go` - a pass over the queue runs in slices of 5 minutes (or 2x what the last
+    scan+pull took); between them the loop scans and pulls events, for 2 minutes at most
+    (`pullBudget`: a log hours behind reads at 15 s a page), WITHOUT the long poll.
     Before, a backlog of hours hid every new local and remote change until it ended. A
     resumed pass keeps its cursor, fixed end and dead marks; its blocked keys are re-read
     from the queue (everything still queued below the cursor). The FRESH lane runs ops

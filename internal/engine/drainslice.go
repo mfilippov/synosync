@@ -31,9 +31,13 @@ import (
 const (
 	// drainSliceMin is the shortest slice; see startDrainSlice.
 	drainSliceMin = 5 * time.Minute
-	// drainSliceShare keeps the scan and the pull between two slices to at most about a tenth of
-	// the time: a slice lasts at least this many times what the last gap took.
-	drainSliceShare = 9
+	// drainSliceShare keeps the scan and the pull between two slices to at most a third of the time:
+	// a slice lasts at least this many times what the last gap took. A smaller share would never
+	// catch up with the event log, which grows by an echo per applied op while the queue drains.
+	drainSliceShare = 2
+	// pullBudget bounds one gap's event pull. A log hours behind was measured at 15 s per
+	// 2000-event page, and reading it to the end stopped the queue for as long as that took.
+	pullBudget = 2 * time.Minute
 	// freshLaneMax bounds the ops one resume considers for the fresh lane; the rest keep their
 	// place in the queue.
 	freshLaneMax = 10_000
@@ -346,14 +350,16 @@ func (e *Engine) freshRunnable(ctx context.Context, fresh []store.QueuedOp, r *d
 
 // pullChanges is the poll of a cycle whose drain yielded: it pulls each subscribed view's events
 // from its own cursor and queues them, without the long poll that would hold the loop, and
-// without a drain of its own - the resumed one runs them first.
+// without a drain of its own - the resumed one runs them first. It reads for pullBudget at
+// most; the per-page cursor carries the rest to the next gap.
 func (e *Engine) pullChanges(ctx context.Context) error {
 	subs, err := e.pollSubscriptions(ctx)
 	if err != nil {
 		return err
 	}
+	until := e.now().Add(pullBudget)
 	for _, s := range subs {
-		if err := e.pullView(ctx, uint64(s.ViewID)); err != nil { // #nosec G115 -- a view_id is a non-negative identifier
+		if err := e.pullView(ctx, uint64(s.ViewID), until); err != nil { // #nosec G115 -- a view_id is a non-negative identifier
 			if isTerminal(err) {
 				return err
 			}

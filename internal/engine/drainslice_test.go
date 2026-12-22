@@ -25,6 +25,7 @@ type sliceClient struct {
 	made  []string
 	polls int
 	pulls int
+	log   int64 // the event log's head; each pull takes a minute and returns one event
 }
 
 func (c *sliceClient) Mkdir(_ context.Context, _, name string, _, _ int64) (actions.Node, error) {
@@ -45,7 +46,11 @@ func (c *sliceClient) LongPoll(context.Context, []actions.Subscription, int) ([]
 
 func (c *sliceClient) PullEvent(_ context.Context, _, _, since int64) ([]actions.Event, int64, error) {
 	c.pulls++
-	return nil, since, nil
+	if since >= c.log {
+		return nil, since, nil
+	}
+	c.tick()
+	return []actions.Event{{SyncID: since + 1, Action: "unknown", Path: "e"}}, since + 1, nil
 }
 
 func sliceEngine(t *testing.T) (*Engine, *store.Store, *sliceClient, func(paths ...string)) {
@@ -343,5 +348,29 @@ func TestLaneMarksCountFromTheHead(t *testing.T) {
 	n := r.next()
 	if !n.dead.has("n1", "k") || n.pageLimit() != 0 {
 		t.Fatalf("next = %+v (limit %d); want the mark active from the head", n, n.pageLimit())
+	}
+}
+
+// TestPullChangesIsBounded pins the other half of sharing the loop: a long event backlog is read a
+// budget at a time, from the cursor the last pull committed, so it cannot stop the queue.
+func TestPullChangesIsBounded(t *testing.T) {
+	e, st, c, _ := sliceEngine(t)
+	v, err := st.GetView(7)
+	if err != nil {
+		t.Fatalf("GetView: %v", err)
+	}
+	v.InitialSyncDone = true
+	if err := st.PutView(7, v); err != nil {
+		t.Fatalf("PutView: %v", err)
+	}
+	c.log = 5
+	for i, want := range []int64{2, 4, 5} { // two one-minute pages fill the budget
+		e.lastViewRefresh = e.now()
+		if err := e.pullChanges(context.Background()); err != nil {
+			t.Fatalf("pullChanges: %v", err)
+		}
+		if got, err := e.cursor(7); err != nil || got != want {
+			t.Fatalf("cursor after pull %d = %d (%v), want %d", i, got, err, want)
+		}
 	}
 }
