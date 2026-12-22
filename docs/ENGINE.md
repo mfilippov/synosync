@@ -521,6 +521,13 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     if ever wrong, a deferred remote create stays on the server and is only missing locally
     until a cold start. Only `uploadIsCreate` ops of synced writable views with their own
     pending baseline, no earlier overlapping op (FIFO), and a proven-gone source.
+    Fresh mkdirs of gone directories join it (their files wait behind them in FIFO); a file is
+    dropped only after every candidate mkdir above it, in seq order. A parent that path-errors
+    is absent when the nearest listed ancestor omits it (it listing the child = a timeout).
+    `applyMkdirOut` likewise drops a fresh mkdir whose local dir is gone once the parent
+    listing shows the path free - before, it CREATED the deleted dir on the server, which is
+    what sent every file beneath to per-op probes. An occupied path or an unproving listing
+    (>10 000 children) takes the ordinary mkdir path, never a wait.
 
 ## queuerepair.go
 

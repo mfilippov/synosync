@@ -24,8 +24,13 @@ package engine
 // rename), a source still on disk, a parent that does not list cleanly or lists the leaf, a big
 // directory, and any op queued behind an earlier op on an overlapping path (the sweep acks out of
 // FIFO order only where FIFO order could not matter).
+//
+// A fresh mkdir of a directory gone from disk is a candidate too, proved the same way (its parent
+// lists no node at its path): the files queued beneath it wait on it in FIFO, so they drop with
+// it - each only once every candidate mkdir above it has, in queue order.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +38,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -75,7 +81,8 @@ func (e *Engine) wantVanishedSweep() {
 // sweepCandidate is one queued vanished fresh create the sweep may drop.
 type sweepCandidate struct {
 	qo     store.QueuedOp
-	parent string // the server-side parent the leaf must be absent from
+	parent string   // the server-side parent the leaf must be absent from
+	deps   []uint64 // seqs of earlier candidate mkdirs above it: it is dropped only after they are
 }
 
 // maybeSweepVanished runs the sweep at a window boundary when it is wanted and due.
@@ -163,9 +170,16 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats)
 	seed := maphash.MakeSeed()
 	h := func(s string) uint64 { return maphash.String(seed, s) }
 	sep := string(filepath.Separator)
-	prior := make(map[uint64]struct{})    // keys of earlier ops
-	priorDir := make(map[uint64]struct{}) // strict ancestors of earlier ops' keys
-	var byIDDownloads []store.QueuedOp    // inbound downloads whose byid path may add a key
+	// Only ops the sweep leaves queued order a candidate: a candidate is dropped together with
+	// the ones it covers (the files under a vanished mkdir), and one it ends up keeping orders
+	// nothing that matters - every op it would order is a vanished create the server never saw.
+	// Two candidates on the SAME path would share one baseline, so the later one is kept.
+	prior := make(map[uint64]struct{})     // keys of earlier ops the sweep leaves queued
+	priorDir := make(map[uint64]struct{})  // strict ancestors of those keys
+	candExact := make(map[uint64]struct{}) // keys of earlier candidates
+	candBelow := make(map[uint64]struct{}) // strict ancestors of earlier candidates' keys
+	candMkdir := make(map[uint64]uint64)   // key -> seq of earlier candidate mkdirs
+	var byIDDownloads []store.QueuedOp     // inbound downloads whose byid path may add a key
 	var cands []sweepCandidate
 	capped := false
 	err = e.store.ScanPending(func(qo store.QueuedOp) error {
@@ -179,14 +193,16 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats)
 		}
 		stats.scanned++
 		isUpload := qo.Direction == store.DirOutbound && qo.Type == store.OpUpload
+		isMkdir := freshMkdirShape(qo.Op)
 		if isUpload {
 			stats.uploads++
 		}
+		candidate := false
 		switch {
-		case !isUpload:
+		case !isUpload && !isMkdir:
 		case !known || !eligible[qo.ViewID]:
 			stats.ineligible++
-		case !freshCreateShape(qo.Op):
+		case isUpload && !freshCreateShape(qo.Op):
 			stats.notCreate++
 			stats.example(fmt.Sprintf("not a fresh create (file_id=%t base_synced=%t base_hash=%t)", qo.FileID != "", qo.BaseWasSynced, qo.BaseLocalHash != ""), qo.Path)
 		default:
@@ -194,6 +210,10 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats)
 			why := ""
 			if _, ok := prior[h(k)]; ok {
 				why = "an earlier op on the same path"
+			} else if _, ok := candExact[h(k)]; ok {
+				why = "an earlier vanished create of the same path"
+			} else if _, ok := candBelow[h(k)]; ok {
+				why = "an earlier vanished create beneath it"
 			} else if _, ok := priorDir[h(k)]; ok {
 				why = "an earlier op beneath it"
 			} else {
@@ -221,7 +241,24 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats)
 			if parent == "." || parent == "/" {
 				parent = viewRootPath
 			}
-			cands = append(cands, sweepCandidate{qo: qo, parent: parent})
+			var deps []uint64
+			for a := k; ; {
+				i := strings.LastIndex(a, sep)
+				if i <= 0 {
+					break
+				}
+				a = a[:i]
+				if s, ok := candMkdir[h(a)]; ok {
+					deps = append(deps, s)
+				}
+				candBelow[h(a)] = struct{}{}
+			}
+			cands = append(cands, sweepCandidate{qo: qo, parent: parent, deps: deps})
+			candExact[h(k)] = struct{}{}
+			if isMkdir {
+				candMkdir[h(k)] = qo.Seq
+			}
+			candidate = true
 			if len(cands) >= vanishedSweepMaxOps {
 				// Later ops cannot overlap an EARLIER candidate in a way that matters (FIFO
 				// runs them after it), so the scan can stop here.
@@ -230,6 +267,9 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats)
 			}
 		}
 		for _, k := range keys {
+			if candidate {
+				break
+			}
 			prior[h(k)] = struct{}{}
 			for a := k; ; {
 				i := strings.LastIndex(a, sep)
@@ -334,6 +374,12 @@ func (e *Engine) keepVanishedSources(ctx context.Context, cands []sweepCandidate
 		if err != nil {
 			continue
 		}
+		if c.qo.Type == store.OpMkdir {
+			if dirGone(abs) {
+				kept = append(kept, c)
+			}
+			continue
+		}
 		if dirGone(filepath.Dir(abs)) || e.uploadSourceGone(abs) {
 			kept = append(kept, c)
 		}
@@ -368,6 +414,7 @@ func (e *Engine) listVanishedParents(ctx context.Context, cands []sweepCandidate
 	)
 	lctx, stop := context.WithCancel(ctx)
 	defer stop()
+	memo := &serverDirMemo{answers: make(map[serverDirKey]serverDirAnswer)}
 	work := make(chan dirKey)
 	workers := max(e.limits.Workers, 1)
 	for range workers {
@@ -375,7 +422,7 @@ func (e *Engine) listVanishedParents(ctx context.Context, cands []sweepCandidate
 		go func() {
 			defer wg.Done()
 			for k := range work {
-				names, lerr := e.completeListing(lctx, int64(k.view), k.parent) // #nosec G115 -- a view_id is a non-negative identifier
+				names, absent, lerr := memo.listOrAbsent(lctx, e, k.view, k.parent)
 				if lerr != nil {
 					if !errors.Is(lerr, errIncompleteListing) && !errors.Is(lerr, actions.ErrPathError) {
 						// Not an answer about this directory: the connection, the session or the
@@ -393,7 +440,7 @@ func (e *Engine) listVanishedParents(ctx context.Context, cands []sweepCandidate
 				var drop []sweepCandidate
 				found := 0
 				for _, c := range byDir[k] {
-					if _, there := names[normpath.Key(path.Base(c.qo.Path))]; there {
+					if _, there := names[normpath.Key(path.Base(c.qo.Path))]; there && !absent {
 						found++
 						continue
 					}
@@ -459,6 +506,10 @@ var errSweepCapped = errors.New("engine: vanished-create sweep reached its cap")
 // the one decided on and that the baseline still carries no server facts.
 func (e *Engine) dropVanishedCreates(ctx context.Context, cands []sweepCandidate) (int, error) {
 	dropped := 0
+	// In queue order, so a candidate mkdir commits before the files beneath it, and a file whose
+	// mkdir stayed queued (rejected anywhere above) stays queued too.
+	slices.SortFunc(cands, func(a, b sweepCandidate) int { return cmp.Compare(a.qo.Seq, b.qo.Seq) })
+	done := make(map[uint64]bool)
 	for start := 0; start < len(cands); start += vanishedSweepCommitEvery {
 		if err := ctx.Err(); err != nil {
 			return dropped, err
@@ -469,9 +520,12 @@ func (e *Engine) dropVanishedCreates(ctx context.Context, cands []sweepCandidate
 			acked = acked[:0]
 			for _, c := range chunk {
 				op := c.qo.Op
+				if slices.ContainsFunc(c.deps, func(s uint64) bool { return !done[s] }) {
+					continue // an earlier mkdir above it was not dropped
+				}
 				bl, berr := b.GetBaseline(op.ViewID, op.Path)
-				if berr != nil || bl.State != store.StatePending || bl.FileType != fileType(false) ||
-					bl.LocalHash != op.LocalHash || bl.FileID != "" || bl.ServerHash != "" {
+				isDir := op.Type == store.OpMkdir
+				if berr != nil || !pendingFreshRecord(bl, isDir) || (!isDir && bl.LocalHash != op.LocalHash) {
 					// Missing, unreadable, or not the pending record this create wrote - the server
 					// may know the path, or another op owns it now: the per-op path decides.
 					continue
@@ -487,6 +541,7 @@ func (e *Engine) dropVanishedCreates(ctx context.Context, cands []sweepCandidate
 					return derr
 				}
 				acked = append(acked, c.qo.Seq)
+				done[c.qo.Seq] = true // seen by the files beneath it, in this chunk or a later one
 			}
 			return nil
 		})
@@ -500,4 +555,127 @@ func (e *Engine) dropVanishedCreates(ctx context.Context, cands []sweepCandidate
 		e.drainTiming.vanishedDropped.Add(int64(len(acked)))
 	}
 	return dropped, nil
+}
+
+// freshMkdirShape reports whether op is an outbound create of a directory the server never held.
+func freshMkdirShape(op store.Op) bool {
+	return op.Direction == store.DirOutbound && op.Type == store.OpMkdir && op.FileID == "" && containable(op.Path)
+}
+
+// pendingFreshRecord reports whether bl is the pending record a fresh create of kind wrote: no
+// server facts, so the server never acknowledged anything at the path.
+func pendingFreshRecord(bl store.Baseline, isDir bool) bool {
+	return bl.State == store.StatePending && bl.FileType == fileType(isDir) && bl.FileID == "" && bl.ServerHash == ""
+}
+
+// dropVanishedMkdir acks a fresh mkdir whose local directory is gone, dropping its pending
+// baseline in the same transaction (a baseline the server has since given facts is left for the
+// next scan to reconcile).
+func (e *Engine) dropVanishedMkdir(qo store.QueuedOp) error {
+	op := qo.Op
+	err := e.store.Batch(func(b *store.Batch) error {
+		acked, aerr := b.AckIfMatch(qo.Seq, op)
+		if aerr != nil || !acked {
+			return aerr
+		}
+		bl, berr := b.GetBaseline(op.ViewID, op.Path)
+		if berr == nil && pendingFreshRecord(bl, true) {
+			return b.DeleteBaseline(op.ViewID, op.Path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("engine: drop vanished mkdir %d/%q: %w", op.ViewID, op.Path, err)
+	}
+	e.log.Debug("engine: mkdir target vanished before apply; dropping op", "view", op.ViewID, "path", op.Path)
+	return errDeadLettered
+}
+
+// serverDirKey and serverDirAnswer memoise, for one sweep, what the server said about a
+// directory: its complete listing, or that it is absent - proved by the complete listing of the
+// nearest ancestor that lists, which omits the next component down. A directory that path-errors
+// is the shape the vanished mkdirs leave behind, and its never-uploaded files are absent with it.
+type serverDirKey struct {
+	view uint64
+	dir  string
+}
+
+type serverDirAnswer struct {
+	names  map[string]struct{}
+	absent bool
+	err    error
+}
+
+type serverDirMemo struct {
+	mu      sync.Mutex
+	answers map[serverDirKey]serverDirAnswer
+}
+
+// listOrAbsent returns dir's complete listing, or absent=true when the server provably holds no
+// directory there (see serverDirAnswer); anything else is an error and proves nothing.
+func (m *serverDirMemo) listOrAbsent(ctx context.Context, e *Engine, view uint64, dir string) (map[string]struct{}, bool, error) {
+	k := serverDirKey{view, dir}
+	m.mu.Lock()
+	a, ok := m.answers[k]
+	m.mu.Unlock()
+	if ok {
+		return a.names, a.absent, a.err
+	}
+	a = m.resolve(ctx, e, view, dir)
+	if ctx.Err() == nil {
+		m.mu.Lock()
+		m.answers[k] = a
+		m.mu.Unlock()
+	}
+	return a.names, a.absent, a.err
+}
+
+func (m *serverDirMemo) resolve(ctx context.Context, e *Engine, view uint64, dir string) serverDirAnswer {
+	names, err := e.completeListing(ctx, int64(view), dir) // #nosec G115 -- a view_id is a non-negative identifier
+	if err == nil || !errors.Is(err, actions.ErrPathError) || dir == viewRootPath {
+		return serverDirAnswer{names: names, err: err}
+	}
+	parent := path.Dir(dir)
+	if parent == "." || parent == "/" {
+		parent = viewRootPath
+	}
+	pnames, pabsent, perr := m.listOrAbsent(ctx, e, view, parent)
+	switch {
+	case perr != nil && !errors.Is(perr, errIncompleteListing) && !errors.Is(perr, actions.ErrPathError):
+		return serverDirAnswer{err: perr} // the connection or the context, not an answer
+	case perr != nil:
+		return serverDirAnswer{err: err}
+	case pabsent:
+		return serverDirAnswer{absent: true}
+	}
+	if _, there := pnames[normpath.Key(path.Base(dir))]; there {
+		// The parent lists it, yet it path-errored: a timeout, not an absence.
+		return serverDirAnswer{err: err}
+	}
+	return serverDirAnswer{absent: true}
+}
+
+// errServerOccupied reports that the server holds a node where a vanished create was to go.
+var errServerOccupied = errors.New("engine: the server holds a node at the vanished create's path")
+
+// serverHoldsNothingAt returns nil when the complete listing of p's parent omits it, or the
+// parent itself is provably absent; errServerOccupied when the server holds something there, and
+// the listing's error when it proves nothing.
+func (e *Engine) serverHoldsNothingAt(ctx context.Context, viewID uint64, p string) error {
+	parent := path.Dir(p)
+	if parent == "." || parent == "/" {
+		parent = viewRootPath
+	}
+	memo := &serverDirMemo{answers: make(map[serverDirKey]serverDirAnswer)}
+	names, absent, err := memo.listOrAbsent(ctx, e, viewID, parent)
+	switch {
+	case err != nil:
+		return err
+	case absent:
+		return nil
+	}
+	if _, there := names[normpath.Key(path.Base(p))]; there {
+		return errServerOccupied
+	}
+	return nil
 }

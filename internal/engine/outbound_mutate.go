@@ -48,6 +48,27 @@ func (e *Engine) applyMkdirOut(ctx context.Context, op store.Op) error {
 	if !containable(op.Path) {
 		return fmt.Errorf("%w: outbound mkdir path %q in view %d", errRejectedPath, op.Path, op.ViewID)
 	}
+	if op.FileID == "" && e.localTargetGone(op.ViewID, op.Path) {
+		// The directory this mkdir was to create is gone from disk: the user deleted it before the
+		// push ran. Creating it on the server anyway made every never-uploaded file beneath it look
+		// like a child of a live server directory, to be probed one by one, and queued the
+		// directory itself for a later remove. No remote update rides on a directory create
+		// (reconcile defers only downloads to a queued push), so nothing is owed: drop it.
+		//
+		// What it must not hide is a directory a peer created at the same path: a cold start skips a
+		// path this op owns, so dropping it unseen could leave that node never brought down. Drop
+		// only once the server is shown to hold nothing there (vanishedsweep.go's listing proof);
+		// a lost connection keeps the op queued. A node already there, or a listing that proves
+		// nothing (a parent past the sweep's child bound, a path error the walk cannot place), takes
+		// the ordinary path below as before - never a wait the op could not leave.
+		switch err := e.serverHoldsNothingAt(ctx, op.ViewID, op.Path); {
+		case err == nil:
+			return errMkdirTargetGone
+		case !errors.Is(err, errServerOccupied) && !errors.Is(err, errIncompleteListing) &&
+			!errors.Is(err, actions.ErrPathError):
+			return err
+		}
+	}
 	parentID, err := e.resolveParentID(op.ViewID, op.Path)
 	if err != nil {
 		// Order B: a preceding inbound OpRemove of the whole parent directory

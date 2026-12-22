@@ -15,6 +15,8 @@ Notable changes to synosync. The format follows
 - Queued uploads of files that were never uploaded and are now deleted locally are
   dropped in bulk: one listing per folder confirms nothing waits on the server, instead
   of four requests per file - a deleted subtree of a million files takes minutes.
+- A folder deleted locally before its upload is no longer created on the server; its
+  queued files are dropped with it in bulk.
 - The log reports how many vanished uploads were dropped per minute instead of one
   warning per file; sibling files share answers about their parent folders.
 - A large upload no longer fails on every attempt with "no reply after the keep-alive

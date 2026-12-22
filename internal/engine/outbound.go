@@ -81,6 +81,10 @@ var errNoOutbound = errors.New("engine: leased client does not support outbound 
 // baseline so the next scan reconciles the new on-disk reality.
 var errUploadSourceGone = errors.New("engine: upload source no longer exists")
 
+// errMkdirTargetGone marks an outbound OpMkdir of a directory the server never held whose local
+// directory is gone: applyOutbound drops it and its pending baseline (dropVanishedMkdir).
+var errMkdirTargetGone = errors.New("engine: mkdir target no longer exists locally")
+
 // applyOutbound performs a single queued DirOutbound operation against the server and,
 // on success, advances its baseline to StateSynced and Acks the queue record. It mirrors
 // applyOp's inbound bookkeeping with outbound-specific error handling. This function
@@ -582,6 +586,9 @@ func (e *Engine) classifyOutboundFailure(ctx context.Context, qo store.QueuedOp,
 			return dlErr
 		}
 		return errDeadLettered
+	}
+	if errors.Is(err, errMkdirTargetGone) {
+		return e.dropVanishedMkdir(qo)
 	}
 	if errors.Is(err, errUploadSourceGone) {
 		// The file this upload was to push vanished before it applied. It can never be sent,
