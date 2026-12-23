@@ -182,6 +182,11 @@ func TestScanViewParallelMatchesSerial(t *testing.T) {
 		if err != nil {
 			t.Fatalf("scanView(workers=%d): %v", workers, err)
 		}
+		// Two trees are two sets of directories: their identities differ wherever the platform
+		// reports one.
+		for i := range entries {
+			entries[i].dirID = fileIdent{}
+		}
 		return entries, unreadable
 	}
 

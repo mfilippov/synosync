@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mfilippov/synosync/internal/actions"
+	"github.com/mfilippov/synosync/internal/normpath"
 	"github.com/mfilippov/synosync/internal/store"
 )
 
@@ -96,11 +97,13 @@ func TestSweepDropsVanishedFreshCreatesInBulk(t *testing.T) {
 // path, which decides it against the server node itself.
 func TestSweepLeavesWhatItCannotProve(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		listing []actions.Node
-		setup   func(t *testing.T, e *Engine, st *store.Store)
+		name     string
+		listing  []actions.Node
+		setup    func(t *testing.T, e *Engine, st *store.Store)
+		foldOnly bool // the case holds only where names fold; elsewhere the two are different files
 	}{
-		{name: "the leaf is on the server", listing: []actions.Node{{Name: "F000.TXT", FileID: "peer"}}},
+		{name: "the leaf is on the server", listing: []actions.Node{{Name: "f000.txt", FileID: "peer"}}},
+		{name: "a case variant of the leaf is on the server", foldOnly: true, listing: []actions.Node{{Name: "F000.TXT", FileID: "peer"}}},
 		{name: "a nameless child", listing: []actions.Node{{FileID: "x"}}},
 		{name: "the source is still on disk", setup: func(t *testing.T, e *Engine, _ *store.Store) {
 			abs, err := e.abs(7, "a/b/f000.txt")
@@ -121,6 +124,9 @@ func TestSweepLeavesWhatItCannotProve(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.foldOnly && !normpath.CaseInsensitive() {
+				t.Skip("names are case-sensitive here")
+			}
 			c := &pushClient{listResult: map[string][]actions.Node{"a/b": tc.listing}}
 			e, st := sweepEngine(t, c)
 			seedFreshCreates(t, st, "a/b", 1)
