@@ -40,6 +40,9 @@ Notable changes to synosync. The format follows
   turn (probe, read, send, commit, ack) and the database's write costs.
 - A mass delete no longer waits for two database commits per file: removes finishing
   together share one.
+- Reading the event log after a mass upload or delete no longer commits to the database once
+  per event, which took 11 s per 2000 events; the queue also pauses for a smaller share of
+  the time while it drains.
 - With `log_level` set to debug, the log reports once a minute how long the server takes
   per request type.
 

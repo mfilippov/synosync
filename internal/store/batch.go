@@ -34,6 +34,7 @@ type Writer interface {
 	PutBaseline(viewID uint64, path string, b Baseline) error
 	MoveBaseline(viewID uint64, fromPath, toPath string, b Baseline) error
 	GetBaseline(viewID uint64, path string) (Baseline, error)
+	DeleteBaseline(viewID uint64, path string) error
 	// PathByID resolves a node's current path. It is part of the seam because a caller that
 	// must write the queue record and the baseline it arms in ONE transaction (reconcile's
 	// enqueue/markPending pair) has to resolve the node inside that transaction too - reaching

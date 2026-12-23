@@ -374,3 +374,18 @@ func TestPullChangesIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// TestDrainSliceLen pins how a slice follows the gap before it.
+func TestDrainSliceLen(t *testing.T) {
+	for _, tc := range []struct{ gap, want time.Duration }{
+		{0, 5 * time.Minute},
+		{30 * time.Second, 5 * time.Minute},
+		{90 * time.Second, 450 * time.Second},
+		{3 * time.Minute, 10 * time.Minute},
+		{20 * time.Minute, 40 * time.Minute},
+	} {
+		if got := drainSliceLen(tc.gap); got != tc.want {
+			t.Errorf("drainSliceLen(%v) = %v, want %v", tc.gap, got, tc.want)
+		}
+	}
+}

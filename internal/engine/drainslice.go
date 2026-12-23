@@ -31,12 +31,17 @@ import (
 const (
 	// drainSliceMin is the shortest slice; see startDrainSlice.
 	drainSliceMin = 5 * time.Minute
-	// drainSliceShare keeps the scan and the pull between two slices to at most a third of the time:
-	// a slice lasts at least this many times what the last gap took. A smaller share would never
-	// catch up with the event log, which grows by an echo per applied op while the queue drains.
+	// drainSliceMax is the longest slice worth its delay in noticing a change; only a gap long
+	// enough for drainSliceShare to ask for more exceeds it.
+	drainSliceMax = 10 * time.Minute
+	// drainSliceWant is how many gaps a slice should last, up to drainSliceMax: the scan and the
+	// pull then take a sixth of the time.
+	drainSliceWant = 5
+	// drainSliceShare is how many gaps a slice lasts at least, however long the gap: the scan and
+	// the pull never take more than a third of the time.
 	drainSliceShare = 2
-	// pullBudget bounds one gap's event pull. A log hours behind was measured at 15 s per
-	// 2000-event page, and reading it to the end stopped the queue for as long as that took.
+	// pullBudget bounds one gap's event pull, so that a log far behind does not stop the queue for
+	// as long as reading it to the end takes.
 	pullBudget = 2 * time.Minute
 	// freshLaneMax bounds the ops one resume considers for the fresh lane; the rest keep their
 	// place in the queue.
@@ -81,7 +86,12 @@ func (e *Engine) drainSliceSpent() bool {
 }
 
 func (e *Engine) startDrainSlice() {
-	e.drainSlice.end = e.now().Add(max(drainSliceMin, drainSliceShare*e.drainSlice.gap))
+	e.drainSlice.end = e.now().Add(drainSliceLen(e.drainSlice.gap))
+}
+
+// drainSliceLen is how long a slice lasts when the gap before it took gap.
+func drainSliceLen(gap time.Duration) time.Duration {
+	return max(drainSliceMin, min(drainSliceWant*gap, drainSliceMax), drainSliceShare*gap)
 }
 
 // takeDrainResume returns the pass to resume, if any, and clears it: a drain that fails before it
