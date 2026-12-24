@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -62,21 +63,35 @@ func TestWatchFileCreateWakes(t *testing.T) {
 	waitWake(t, wake, time.Second)
 }
 
+// TestWatchBurstCoalescesToOneWake pins the debounce: events closer together than the window end
+// in one wake, a window after the last. It runs on a fake clock and a fake event source: written to
+// a real disk, the burst itself outlasted the window on a slow machine and rightly woke twice.
 func TestWatchBurstCoalescesToOneWake(t *testing.T) {
-	root := t.TempDir()
-	wake, cancel := startWatcher(t, root)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeFSWatcher()
+		w := New("unused", nil, WithDebounce(testDebounce))
+		wake := make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go w.run(ctx, fake, wake)
 
-	// A rapid burst within the debounce window must collapse to one wake.
-	for i := range 10 {
-		p := filepath.Join(root, "f"+string(rune('0'+i)))
-		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
-			t.Fatal(err)
+		var last time.Time
+		for i := range 10 {
+			time.Sleep(testDebounce / 2)
+			last = time.Now()
+			select {
+			case fake.events <- fsnotify.Event{Name: "f" + string(rune('0'+i)), Op: fsnotify.Write}:
+			case <-time.After(time.Second):
+				t.Fatalf("event %d was not received", i)
+			}
 		}
-	}
-	waitWake(t, wake, time.Second)
-	// No further wake should follow from the same burst.
-	assertNoWake(t, wake, 5*testDebounce)
+		waitWake(t, wake, time.Second)
+		if after := time.Since(last); after != testDebounce {
+			t.Errorf("woke %s after the last event, want the debounce window (%s)", after, testDebounce)
+		}
+		// No further wake should follow from the same burst.
+		assertNoWake(t, wake, 5*testDebounce)
+	})
 }
 
 func TestWatchModifyAndDeleteWake(t *testing.T) {
