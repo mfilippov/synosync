@@ -79,7 +79,11 @@ func TestWatchBurstCoalescesToOneWake(t *testing.T) {
 		for i := range 10 {
 			time.Sleep(testDebounce / 2)
 			last = time.Now()
-			fake.events <- fsnotify.Event{Name: "f" + string(rune('0'+i)), Op: fsnotify.Write}
+			select {
+			case fake.events <- fsnotify.Event{Name: "f" + string(rune('0'+i)), Op: fsnotify.Write}:
+			case <-time.After(time.Second):
+				t.Fatalf("event %d was not received", i)
+			}
 		}
 		waitWake(t, wake, time.Second)
 		if after := time.Since(last); after != testDebounce {
