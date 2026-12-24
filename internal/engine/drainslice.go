@@ -81,8 +81,11 @@ func (e *Engine) drainOwed() bool { return e.drainSlice.owed != nil }
 
 // drainSliceSpent reports whether the running slice has used its time. A streaming cold start is
 // never sliced: it interleaves its own work between windows (coldIngest).
-func (e *Engine) drainSliceSpent() bool {
-	return e.coldIngest == nil && !e.drainSlice.end.IsZero() && !e.now().Before(e.drainSlice.end)
+func (e *Engine) drainSliceSpent() bool { return e.drainSliceSpentIn(0) }
+
+// drainSliceSpentIn reports whether the running slice will have used its time d from now.
+func (e *Engine) drainSliceSpentIn(d time.Duration) bool {
+	return e.coldIngest == nil && !e.drainSlice.end.IsZero() && !e.now().Add(d).Before(e.drainSlice.end)
 }
 
 func (e *Engine) startDrainSlice() {

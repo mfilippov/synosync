@@ -125,6 +125,11 @@ func (e *Engine) dueAbsenceRevisits() []uint64 {
 // absenceRevisitEvery. It is called between the main pass's windows, so a re-check never overlaps
 // a window's batch. A re-checked op that fails the same way again is re-entered by drainBatch; one
 // that settles leaves the queue as it would on any pass.
+//
+// The drain slice bounds it like the main pass: past the slice's end no further batch starts. The
+// first one always runs, or windows that each outlast a slice would never let a proof complete. What
+// is left keeps the time of its last probe, so the next slice re-checks it if that is still inside
+// the span.
 func (e *Engine) revisitAbsences(ctx context.Context) error {
 	now := e.now()
 	if !e.lastAbsenceRevisit.IsZero() && now.Sub(e.lastAbsenceRevisit) < absenceRevisitEvery {
@@ -148,8 +153,13 @@ func (e *Engine) revisitAbsences(ctx context.Context) error {
 		dead     deadOutputs
 		firstErr error
 	)
+	ran := 0
 	for start := 0; start < len(ops); start += e.limits.DrainBatch {
+		if start > 0 && e.drainSliceSpent() {
+			break
+		}
 		end := min(start+e.limits.DrainBatch, len(ops))
+		ran = end
 		if err := e.drainBatch(ctx, ops[start:end], &blocked, &dead); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -164,7 +174,7 @@ func (e *Engine) revisitAbsences(ctx context.Context) error {
 	}
 	if left, lerr := e.store.QueuedOpsBySeq(due); lerr == nil {
 		e.log.Info("engine: re-checked ops awaiting an absence proof",
-			"ops", len(ops), "settled", len(ops)-len(left))
+			"ops", ran, "settled", len(ops)-len(left), "left_for_next_slice", len(ops)-ran)
 	}
 	return firstErr
 }

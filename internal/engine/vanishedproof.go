@@ -16,11 +16,17 @@ package engine
 // answers wrongly once does not do so twice a minute apart (absencestreak.go's rule). The wait is
 // one per sweep for all its roots together, holds no worker, and is only paid for a backlog large
 // enough to be worth it; a smaller one stays on the per-op path.
+//
+// The drain slice bounds the proof too: files spread over many directories the server does hold
+// cost a listing each. Listing takes only a share of what is left of the slice, so that the roots it
+// finds can still be confirmed and their files dropped in the same sweep. A candidate the proof did
+// not get to is unproved, never absent, and the next sweep starts with it (sweepResumes).
 
 import (
 	"context"
 	"errors"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +39,15 @@ import (
 // missingRootWaitMin is how many candidates must hang on unconfirmed roots for the sweep to wait
 // out the second observation.
 const missingRootWaitMin = 256
+
+const (
+	// sweepListShare is the part (1/n) of the slice's remaining time spent on listings. Confirming
+	// the roots they find costs up to three times as long again, plus the wait.
+	sweepListShare = 6
+	// sweepListMin keeps the sweeps at the end of a slice from getting ever shorter: each one reads
+	// the queue first.
+	sweepListMin = 30 * time.Second
+)
 
 // serverDirKey names one directory of one view.
 type serverDirKey struct {
@@ -92,6 +107,15 @@ func (m *serverDirMemo) state(ctx context.Context, view uint64, dir string) serv
 	return en.ans
 }
 
+// answered returns dir's answer if this proof asked for it. Call it once the proof's workers are done.
+func (m *serverDirMemo) answered(k serverDirKey) (serverDirAnswer, bool) {
+	en := m.answers[k]
+	if en == nil {
+		return serverDirAnswer{}, false
+	}
+	return en.ans, true
+}
+
 // held reports whether this proof resolved k and found it is not a topmost missing directory. Call
 // it once the proof's workers are done.
 func (m *serverDirMemo) held(k serverDirKey) bool {
@@ -125,6 +149,11 @@ type sweepProof struct {
 	present  int   // candidates whose path the server holds
 	roots    int   // confirmed topmost missing directories
 	unproved int   // candidates left because an answer or a root was not proved
+	// cut: the slice ended before every directory had been asked, in this sweep or an earlier one
+	// of the run, and every root observed.
+	// newlyAsked: directories the server holds that no earlier sweep of the run had asked.
+	cut        bool
+	newlyAsked int
 }
 
 // missingRoot is what the sweep has observed of one topmost missing directory.
@@ -155,7 +184,26 @@ func (e *Engine) proveServerAbsence(ctx context.Context, cands []sweepCandidate)
 		}
 		byDir[k] = append(byDir[k], c)
 	}
+	// Directories an earlier, cut-short sweep already asked go last.
+	known := e.vanishedSweep.asked
+	slices.SortStableFunc(order, func(a, b serverDirKey) int {
+		_, ka := known[a]
+		_, kb := known[b]
+		switch {
+		case ka == kb:
+			return 0
+		case kb:
+			return -1
+		}
+		return 1
+	})
+	spent := e.sweepListBudget()
+	var started atomic.Int64
 	err := e.forEachDir(ctx, order, func(ctx context.Context, k serverDirKey) error {
+		// The first is always asked, so a sweep that starts late still gets somewhere.
+		if started.Add(1) > 1 && spent() {
+			return nil
+		}
 		if a := memo.state(ctx, k.view, k.dir); a.err != nil && !provesNothing(a.err) {
 			return a.err
 		}
@@ -165,7 +213,20 @@ func (e *Engine) proveServerAbsence(ctx context.Context, cands []sweepCandidate)
 	under := make(map[serverDirKey][]sweepCandidate) // by the root of their absence
 	if err == nil {
 		for _, k := range order {
-			a := memo.state(ctx, k.view, k.dir)
+			a, ok := memo.answered(k)
+			_, before := known[k]
+			if !ok {
+				proof.cut = proof.cut || !before
+				proof.unproved += len(byDir[k])
+				continue
+			}
+			if !before && !a.absent() {
+				if e.vanishedSweep.asked == nil {
+					e.vanishedSweep.asked = make(map[serverDirKey]struct{})
+				}
+				e.vanishedSweep.asked[k] = struct{}{}
+				proof.newlyAsked++
+			}
 			switch {
 			case a.err != nil:
 				proof.unproved += len(byDir[k])
@@ -185,7 +246,9 @@ func (e *Engine) proveServerAbsence(ctx context.Context, cands []sweepCandidate)
 			}
 		}
 		var confirmed map[serverDirKey]bool
-		confirmed, err = e.confirmMissingRoots(ctx, memo, under)
+		var cut bool
+		confirmed, cut, err = e.confirmMissingRoots(ctx, memo, under)
+		proof.cut = proof.cut || cut
 		for r, cs := range under {
 			if confirmed[r] {
 				proof.roots++
@@ -199,11 +262,27 @@ func (e *Engine) proveServerAbsence(ctx context.Context, cands []sweepCandidate)
 	return droppable, proof, err
 }
 
+// sweepListBudget returns the test for whether one sweep's listings have used their share of the
+// running slice; without a slice they never do.
+func (e *Engine) sweepListBudget() func() bool {
+	if e.coldIngest != nil || e.drainSlice.end.IsZero() {
+		return func() bool { return false }
+	}
+	now := e.now()
+	until := now.Add(max(e.drainSlice.end.Sub(now)/sweepListShare, sweepListMin))
+	if until.After(e.drainSlice.end) {
+		until = e.drainSlice.end
+	}
+	return func() bool { return !e.now().Before(until) }
+}
+
 // confirmMissingRoots returns the roots observed missing twice, at least absenceStreakMinAge
 // apart. The first observation is memo's listing plus a probe of the root's own path; a second
 // one lists afresh. Observations carry over between sweeps for absenceStreakMaxSpan, so a backlog
-// taken in several sweeps waits once.
-func (e *Engine) confirmMissingRoots(ctx context.Context, memo *serverDirMemo, under map[serverDirKey][]sweepCandidate) (map[serverDirKey]bool, error) {
+// taken in several sweeps waits once. A root counts only if this call observed it too. cut reports
+// that the slice ended, or would have during the wait, before every root was observed.
+func (e *Engine) confirmMissingRoots(ctx context.Context, memo *serverDirMemo, under map[serverDirKey][]sweepCandidate) (confirmed map[serverDirKey]bool, cut bool, err error) {
+	start := e.now()
 	seen := e.vanishedSweep.roots
 	if seen == nil {
 		seen = make(map[serverDirKey]missingRoot)
@@ -218,13 +297,26 @@ func (e *Engine) confirmMissingRoots(ctx context.Context, memo *serverDirMemo, u
 	for k := range under {
 		roots = append(roots, k)
 	}
-	if err := e.observeMissingRoots(ctx, memo, roots, seen); err != nil {
-		return nil, err
+	// The ones already observed first: one more observation may settle them.
+	slices.SortFunc(roots, func(a, b serverDirKey) int {
+		_, sa := seen[a]
+		_, sb := seen[b]
+		switch {
+		case sa == sb:
+			return 0
+		case sa:
+			return -1
+		}
+		return 1
+	})
+	if cut, err = e.observeMissingRoots(ctx, memo, roots, seen); err != nil {
+		return nil, cut, err
 	}
 	settled := func(k serverDirKey) bool {
 		r, ok := seen[k]
 		apart := r.last.Sub(r.first)
-		return ok && apart >= absenceStreakMinAge && apart <= absenceStreakMaxSpan && e.now().Sub(r.last) <= absenceStreakMaxSpan
+		return ok && !r.last.Before(start) && apart >= absenceStreakMinAge && apart <= absenceStreakMaxSpan &&
+			e.now().Sub(r.last) <= absenceStreakMaxSpan
 	}
 	var waiting []serverDirKey
 	hanging := 0
@@ -238,36 +330,50 @@ func (e *Engine) confirmMissingRoots(ctx context.Context, memo *serverDirMemo, u
 			}
 		}
 	}
-	if hanging >= missingRootWaitMin {
-		switch err := e.sweepWait(ctx, newest.Add(absenceStreakMinAge+time.Second).Sub(e.now())); {
+	wait := newest.Add(absenceStreakMinAge + time.Second).Sub(e.now())
+	switch {
+	case hanging < missingRootWaitMin:
+	case e.drainSliceSpentIn(wait):
+		cut = true
+	default:
+		switch err := e.sweepWait(ctx, wait); {
 		case errors.Is(err, errScanPaused):
 			// A pause is waiting for the drain to yield: leave these roots unconfirmed.
 		case err != nil:
-			return nil, err
+			return nil, cut, err
 		default:
 			again := newServerDirMemo(e)
-			err := e.observeMissingRoots(ctx, again, waiting, seen)
+			more, err := e.observeMissingRoots(ctx, again, waiting, seen)
 			memo.lists.Add(again.lists.Load())
+			cut = cut || more
 			if err != nil {
-				return nil, err
+				return nil, cut, err
 			}
 		}
 	}
-	confirmed := make(map[serverDirKey]bool)
+	confirmed = make(map[serverDirKey]bool)
 	for _, k := range roots {
 		if settled(k) {
 			confirmed[k] = true
 		}
 	}
-	return confirmed, nil
+	return confirmed, cut, nil
 }
 
 // observeMissingRoots records one observation of each root in seen: memo still places it as the
 // topmost missing directory, and a probe of its own path answers with the path-error sentinel.
-// Any other answer ends that root's run.
-func (e *Engine) observeMissingRoots(ctx context.Context, memo *serverDirMemo, roots []serverDirKey, seen map[serverDirKey]missingRoot) error {
-	var mu sync.Mutex
-	return e.forEachDir(ctx, roots, func(ctx context.Context, k serverDirKey) error {
+// Any other answer ends that root's run. Once the slice is spent the rest are left as they were, and
+// cut is true.
+func (e *Engine) observeMissingRoots(ctx context.Context, memo *serverDirMemo, roots []serverDirKey, seen map[serverDirKey]missingRoot) (cut bool, err error) {
+	var (
+		mu      sync.Mutex
+		skipped atomic.Bool
+	)
+	err = e.forEachDir(ctx, roots, func(ctx context.Context, k serverDirKey) error {
+		if e.drainSliceSpent() {
+			skipped.Store(true)
+			return nil
+		}
 		a := memo.state(ctx, k.view, k.dir)
 		if a.err != nil && !provesNothing(a.err) {
 			return a.err
@@ -301,6 +407,7 @@ func (e *Engine) observeMissingRoots(ctx context.Context, memo *serverDirMemo, r
 		seen[k] = r
 		return nil
 	})
+	return skipped.Load(), err
 }
 
 // forEachDir runs fn over keys on as many goroutines as there are workers, stopping at the first

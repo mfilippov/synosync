@@ -510,7 +510,8 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     `absenceRevisitEvery`, or a settled ancestor verdict ages out (`absenceVerdictMaxAge`)
     before a deep chain (d+1 re-checks) completes. Running it ahead of FIFO is safe:
     it ran, so no predecessor was failing, and an overlapping successor has a
-    higher seq. Renames, downloads and inbound ops stay with the main passes.
+    higher seq. Renames, downloads and inbound ops stay with the main passes. The drain
+    slice is checked between batches; the first always runs, or proofs could starve.
   - `absenceprobecache.go` - a vanished FRESH create's walk reuses same-pass (5 s)
     ANCESTOR listings and probes its siblings already asked, so a mass delete no longer
     lists one directory per file. op.Path's own probes are always fresh (the sentinel
@@ -530,6 +531,10 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     listing omits answers for its whole subtree with no turn of its own (bottom-up cost one
     failing listing per absent directory, 86 000 for one tree). The topmost missing one is
     therefore observed twice, by listing AND by path, a minute apart.
+    The drain slice is checked between requests: files spread over many directories the
+    server holds cost a listing each. What was not asked is unproved; the next sweep asks it
+    FIRST (`asked`), and a cut-short sweep repeats only on progress plus one retry
+    (`sweepResumes`) - re-reading the same directories every slice would stop the queue.
     `applyMkdirOut` likewise drops a fresh mkdir whose local dir is gone once the parent
     listing shows the path free - before, it CREATED the deleted dir on the server, which is
     what sent every file beneath to per-op probes. An occupied path or an unproving listing

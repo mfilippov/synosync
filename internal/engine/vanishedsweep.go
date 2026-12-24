@@ -69,6 +69,11 @@ type vanishedSweepState struct {
 	again  bool                         // the last sweep stopped at vanishedSweepMaxOps
 	last   time.Time                    // when the last sweep ran
 	roots  map[serverDirKey]missingRoot // absent roots observed so far; drain goroutine only
+	// asked holds the directories the server was found to hold in sweeps the slice cut short; the
+	// next sweep asks the others first. stalled: the last sweep was cut short with nothing to show
+	// for it. Both are the drain goroutine's only.
+	asked   map[serverDirKey]struct{}
+	stalled bool
 }
 
 // wantVanishedSweep records that a vanished fresh create reached the per-op path, so the next
@@ -94,7 +99,8 @@ func (e *Engine) vanishedSweepDueLocked(now time.Time) bool {
 
 // maybeSweepVanished runs the sweep at a window boundary when it is wanted and due, and again for
 // as long as each one stops at its cap: one window of the per-op path between two sweeps cost
-// minutes on ops the next sweep would have dropped in bulk. The drain slice bounds the run.
+// minutes on ops the next sweep would have dropped in bulk. The drain slice bounds the run, between
+// sweeps here and between server requests inside one (vanishedproof.go).
 func (e *Engine) maybeSweepVanished(ctx context.Context) error {
 	for ctx.Err() == nil && !e.drainSliceSpent() {
 		now := e.now()
@@ -138,21 +144,46 @@ func (e *Engine) sweepVanished(ctx context.Context) error {
 	if err == nil {
 		err = lerr
 	}
-	if capped && dropped >= vanishedSweepMinYield {
+	if e.sweepResumes(proof, dropped) || (capped && dropped >= vanishedSweepMinYield) {
 		// More of the backlog lies past the cap, and this sweep made real progress: run again at
-		// once. A capped sweep stuck behind ops it cannot drop waits its interval instead, rather
-		// than re-reading the same prefix.
+		// once. So it does when the slice cut it short. A capped sweep stuck behind ops it cannot
+		// drop waits its interval instead, rather than re-reading the same prefix.
 		e.stuckMu.Lock()
 		e.vanishedSweep.again = true
 		e.stuckMu.Unlock()
 	}
 	e.log.Info("engine: dropped queued uploads of never-uploaded files that are gone from disk",
 		"dropped", dropped, "candidates", scanned, "source_gone", len(cands), "dirs_listed", proof.lists, "still_on_server", proof.present,
-		"missing_roots", proof.roots, "unproved", proof.unproved,
+		"missing_roots", proof.roots, "unproved", proof.unproved, "cut_short", proof.cut,
 		"ops_scanned", stats.scanned, "uploads", stats.uploads, "not_create", stats.notCreate,
 		"ineligible_view", stats.ineligible, "behind_earlier_op", stats.overlapped, "left_out", stats.examples,
 		"elapsed", e.now().Sub(start).Round(time.Millisecond))
 	return err
+}
+
+// sweepResumes reports whether a sweep the slice cut short goes on at once, in this slice or the
+// next, and keeps what that needs.
+//
+// It must not do so without end: while it is due, the pass does not get past a window of vanished
+// creates. So it goes on only if it dropped something or asked a directory no earlier sweep of the
+// run had, both of which run out. One without either gets a single retry with a whole slice to
+// itself - it may have started too late to confirm its roots - and then waits its interval.
+func (e *Engine) sweepResumes(proof sweepProof, dropped int) bool {
+	st := &e.vanishedSweep
+	switch {
+	case !proof.cut:
+		st.asked, st.stalled = nil, false
+		return false
+	case dropped > 0 || proof.newlyAsked > 0:
+		st.stalled = false
+		return true
+	case st.stalled:
+		st.asked, st.stalled = nil, false
+		return false
+	}
+	st.stalled = true
+	e.drainSlice.end = e.now() // too little of it is left for a proof
+	return true
 }
 
 // vanishedSweepCandidates reads the queue once, in order, and returns the outbound fresh-create
