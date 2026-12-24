@@ -34,6 +34,7 @@ type Writer interface {
 	PutBaseline(viewID uint64, path string, b Baseline) error
 	MoveBaseline(viewID uint64, fromPath, toPath string, b Baseline) error
 	GetBaseline(viewID uint64, path string) (Baseline, error)
+	DeleteBaseline(viewID uint64, path string) error
 	// PathByID resolves a node's current path. It is part of the seam because a caller that
 	// must write the queue record and the baseline it arms in ONE transaction (reconcile's
 	// enqueue/markPending pair) has to resolve the node inside that transaction too - reaching
@@ -120,4 +121,33 @@ func (b *Batch) DeleteBaseline(viewID uint64, path string) error {
 // index writes for the same reason GetBaseline sees its own baseline writes.
 func (b *Batch) PathByID(viewID uint64, fileID string) (string, error) {
 	return pathByIDTx(b.tx, viewID, fileID)
+}
+
+// AckIfMatch removes the queued op at seq inside the batch's transaction, but only while the
+// record there still describes want (same type, direction, view, paths, file id, local hash
+// and base facts): a caller that decided on a snapshot of the queue acks nothing a concurrent writer
+// replaced or already removed. It reports whether it acked.
+func (b *Batch) AckIfMatch(seq uint64, want Op) (bool, error) {
+	q := b.tx.Bucket(bucketQueue)
+	raw := q.Get(encodeUint64(seq))
+	if raw == nil {
+		return false, nil
+	}
+	var got Op
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return false, nil
+	}
+	if got.Type != want.Type || got.Direction != want.Direction || got.ViewID != want.ViewID ||
+		got.Path != want.Path || got.NewPath != want.NewPath || got.FileID != want.FileID ||
+		got.LocalHash != want.LocalHash || got.BaseWasSynced != want.BaseWasSynced ||
+		got.BaseLocalHash != want.BaseLocalHash {
+		return false, nil
+	}
+	if err := touchInboundTx(b.tx, raw); err != nil {
+		return false, err
+	}
+	if err := q.Delete(encodeUint64(seq)); err != nil {
+		return false, fmt.Errorf("store: ack %d: %w", seq, err)
+	}
+	return true, nil
 }

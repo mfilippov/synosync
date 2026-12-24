@@ -28,6 +28,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/mfilippov/synosync/internal/sproto"
 )
 
 // downloadIdleTimeout bounds how long a streamed download reply may go with no
@@ -46,6 +48,20 @@ type idleGuard struct {
 	idle time.Duration
 	// last is the UnixNano timestamp of the most recent read progress.
 	last atomic.Int64
+	// written counts the non-empty writes reported through wrapWriter. The keep-alive
+	// skip bound reads it to tell a server that is still receiving the request body
+	// (its keep-alives are interleaved liveness) from one that only sends keep-alives.
+	written atomic.Uint64
+	// wroteBytes sums the bytes of those writes: the size of the body the server has received,
+	// which sets how long it may take to answer after the body (postBodyGrace).
+	wroteBytes atomic.Uint64
+	// bodyDone records that the whole request body was encoded. Only then does the reply read
+	// grant postBodyGrace: a body that stopped moving midway is a stalled peer, not one
+	// processing what it received.
+	bodyDone atomic.Bool
+	// hasBody marks a turn whose request body is written while the reply is awaited. Set before the
+	// writer starts.
+	hasBody bool
 	// fired records that the watchdog expired the deadline, so the caller can
 	// report the resulting I/O timeout as a stall rather than a generic error.
 	fired  atomic.Bool
@@ -71,6 +87,25 @@ func watchIdle(conn net.Conn, idle time.Duration) *idleGuard {
 	}
 	go g.run()
 	return g
+}
+
+// watchIdleBody is watchIdle for a two-frame turn, whose body writeBody sends concurrently.
+func watchIdleBody(conn net.Conn, idle time.Duration) *idleGuard {
+	g := watchIdle(conn, idle)
+	g.hasBody = true
+	return g
+}
+
+// keepAliveGrace is how long after the last body progress the reply read goes on stepping over
+// keep-alives, whatever their number. A body still being written gets the idle budget: progress
+// shows only once a whole chunk is handed over, and a slow or briefly stalled link can take longer
+// over one than the few seconds the bare count lasts. A complete one gets postBodyGrace, and a turn
+// without a body nothing.
+func (g *idleGuard) keepAliveGrace() time.Duration {
+	if g.hasBody && !g.bodyDone.Load() {
+		return g.idle
+	}
+	return postBodyGrace(g.completedBody())
 }
 
 // idleCheckDivisor sets how often the watchdog samples the progress timestamp
@@ -108,6 +143,35 @@ func (g *idleGuard) run() {
 // progress re-arms the budget. It is called from the read path for every read
 // that delivered at least one byte.
 func (g *idleGuard) progress() { g.last.Store(time.Now().UnixNano()) }
+
+// writeProgress re-arms the budget and counts one non-empty body write of n bytes.
+func (g *idleGuard) writeProgress(n int) {
+	g.written.Add(1)
+	g.wroteBytes.Add(uint64(n)) // #nosec G115 -- n is a positive write count
+	g.progress()
+}
+
+// writes reports how many non-empty body writes the guard has seen so far.
+func (g *idleGuard) writes() uint64 { return g.written.Load() }
+
+// writeBody encodes a two-frame turn's body frame v to w through wrapWriter and, once every
+// byte of it is written, marks the body done.
+func (g *idleGuard) writeBody(w io.Writer, v sproto.Value) error {
+	err := sproto.NewEncoder(g.wrapWriter(w)).Encode(v)
+	if err == nil {
+		g.bodyDone.Store(true)
+	}
+	return err
+}
+
+// completedBody reports the body's size once it was written whole, and 0 before that or for a
+// turn with no body.
+func (g *idleGuard) completedBody() uint64 {
+	if !g.bodyDone.Load() {
+		return 0
+	}
+	return g.wroteBytes.Load()
+}
 
 // stalled reports whether the watchdog expired the deadline (as opposed to the
 // read failing for its own reasons, or the caller's context cancelling it).
@@ -203,7 +267,7 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 		n, err := p.w.Write(chunk)
 		total += n
 		if n > 0 {
-			p.g.progress()
+			p.g.writeProgress(n)
 		}
 		if err != nil {
 			return total, err

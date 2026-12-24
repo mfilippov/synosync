@@ -101,9 +101,14 @@ var ErrLocked = errors.New("store: database is locked by another process")
 // Open and release it with Close.
 type Store struct {
 	db *bolt.DB
+	// writes accumulates the write transactions' lock-wait, run and commit costs for
+	// TakeWriteStats.
+	writes writeStats
 	// batch guards against a Batch closure reaching back for a *Store method, which
 	// deadlocks bolt's writer lock with no timeout and no diagnosis (reentrancy.go).
 	batch batchOwner
+	// settles shares one commit between removes finishing together (settle.go).
+	settles settleGroup
 	// logger is the sink the store's best-effort corruption diagnostics (the
 	// ListViews/ListConflicts/ListDeadLetters corrupt-record skips and the
 	// queue-quarantine Warns) route through, installed via SetLogger. Nil selects
@@ -256,6 +261,15 @@ func Open(path string) (*Store, error) {
 // so a crash leaves the database either untouched or fully cleared.
 func (s *Store) Reset() error {
 	return s.update(func(tx *bolt.Tx) error {
+		// The inbound-queue generation survives the reset, advanced: the queue it describes is
+		// dropped whole, and restarting the counter could repeat a reading a cache still holds.
+		var gen uint64
+		if meta := tx.Bucket(bucketMeta); meta != nil {
+			var ok bool
+			if gen, ok = readInboundGen(tx); !ok {
+				gen = uint64(time.Now().UnixNano())
+			}
+		}
 		for _, name := range allBuckets {
 			if tx.Bucket(name) != nil {
 				if err := tx.DeleteBucket(name); err != nil {
@@ -270,6 +284,9 @@ func (s *Store) Reset() error {
 		// recreated), so record the version directly rather than stepping migrations.
 		if err := tx.Bucket(bucketMeta).Put([]byte(schemaVersionKey), encodeUint64(CurrentSchemaVersion)); err != nil {
 			return fmt.Errorf("store: reset schema version: %w", err)
+		}
+		if err := tx.Bucket(bucketMeta).Put([]byte(inboundGenKey), encodeUint64(gen+1)); err != nil {
+			return fmt.Errorf("store: carry inbound-queue generation: %w", err)
 		}
 		return nil
 	})
@@ -696,7 +713,16 @@ func decodeUint64OK(b []byte) (uint64, bool) {
 // reentrancy guard has one place to stand; see reentrancy.go for what it catches.
 func (s *Store) update(fn func(*bolt.Tx) error) error {
 	s.batch.check("a write")
-	return s.db.Update(fn)
+	var in, out time.Time
+	start := time.Now()
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		in = time.Now()
+		ferr := fn(tx)
+		out = time.Now()
+		return ferr
+	})
+	s.writes.record(start, in, out, time.Now())
+	return err
 }
 
 // view runs fn in a read transaction, guarded the same way. A nested read is the subtler half

@@ -88,9 +88,9 @@ func (c *Client) Upload(ctx context.Context, parentID, name string, mtime int64,
 	// handed to the kernel, so only a peer that stops draining (which stalls the write
 	// too) fires it - down to the write-side floor rate documented on that constant.
 	nc := c.conn.NetConn()
-	guard := watchIdle(nc, actionIdleTimeout)
+	guard := watchIdleBody(nc, actionIdleTimeout)
 	bodyErr := make(chan error, 1)
-	go func() { bodyErr <- sproto.NewEncoder(guard.wrapWriter(nc)).Encode(body) }()
+	go func() { bodyErr <- guard.writeBody(nc, body) }()
 
 	resp, oversize, stalled, err := c.readCappedReplyGuarded(guard)
 	if err != nil {
@@ -272,10 +272,10 @@ func (c *Client) uploadDir(ctx context.Context, parentID, name string, mtime, ro
 		return Node{}, fmt.Errorf("actions: write mkdir request: %w", netctx.Err(ctx, err))
 	}
 
-	guard := watchIdle(c.conn.NetConn(), actionIdleTimeout)
+	guard := watchIdleBody(c.conn.NetConn(), actionIdleTimeout)
 	bodyErr := make(chan error, 1)
 	go func() {
-		bodyErr <- sproto.NewEncoder(guard.wrapWriter(c.conn.NetConn())).Encode(meta(protoBody()))
+		bodyErr <- guard.writeBody(c.conn.NetConn(), meta(protoBody()))
 	}()
 
 	resp, oversize, stalled, err := c.readCappedReplyGuarded(guard)

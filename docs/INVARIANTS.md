@@ -193,7 +193,10 @@ two live clients against a real DSM, and each is the reason a guard exists.
   `FileID` and `ServerHash` for every inbound create it has QUEUED but not applied, so
   a peer's brand-new file matches the identity and hash tests exactly like agreed
   content. The queue is the discriminator (`queuedInboundUnderPrefix`): a child a
-  queued INBOUND op still owes is divergence. That holds for the interleaving where
+  queued INBOUND op still owes is divergence. (The owed paths are cached against
+  the store's inbound-queue generation, a meta counter advanced in the SAME
+  transaction as every inbound queue write, so a cached set is exactly the committed
+  one; one whole-queue decode per directory delete was seconds under a backlog.) That holds for the interleaving where
   the local delete was scanned FIRST - the directory's own remove then holds the
   lower seq and serialises AHEAD of the child's op - and NOT for the reverse, where
   the peer's download was enqueued first and has already applied, leaving the child a
@@ -305,6 +308,18 @@ agreement that no transfer established, it belongs in `markSynced` or nowhere.
   read must step over them (`actions.isKeepAlive`, `auth.readSkippingKeepAlive`);
   one taken as a reply decodes cleanly, carries no verdict and poisons the
   connection. It is not upload-specific - any turn can be preceded by one.
+- **The skip bound counts keep-alives with no request-body progress between them**,
+  not keep-alives per turn (`maxSkippedKeepAlives`, reset on every body write the
+  guard saw). The two-frame upload turns read the reply concurrently with the body,
+  and a live DSM interleaves keep-alives while it receives it: a per-turn count
+  failed every upload longer than nine keep-alive intervals (a 4 GB `resume_upload`,
+  2026-12-20), and the whole-file retry failed the same way forever.
+- **After a COMPLETE body the bound is the count AND `postBodyGrace`** (body size at
+  16 MiB/s, capped at 30 min): the DSM processes a received multi-GiB file before
+  replying, sending keep-alives every ~2 s, and 8 of them (16 s) failed every 6 GB
+  upload (2026-12-21). A body stalled MIDWAY gets the count and the idle budget
+  (`actionIdleTimeout`): progress shows per 4 KiB chunk, and a slow link can take more
+  than 16 s over one. The flood error states the count, the elapsed time and the body size.
 
 ## Move endpoints
 

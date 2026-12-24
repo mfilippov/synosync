@@ -815,7 +815,7 @@ func TestOutboundUploadResumeGrewInWindow(t *testing.T) {
 
 func TestOutboundMkdirRecordsID(t *testing.T) {
 	c := &pushClient{mkdirNode: map[string]actions.Node{"sub": {FileID: "d1", MTime: 7}}}
-	e, st, _ := outboundEngine(t, c, "Photos", "root1")
+	e, st := mkdirOutEngine(t, c, "sub")
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub",
 		LocalMTime: 100, UnixPerm: 755,
@@ -2294,7 +2294,7 @@ func TestOutboundMkdirReplaySafeAfterLostReply(t *testing.T) {
 		mkdirErr:  actions.ErrPathError,
 		queryNode: map[string]actions.Node{"sub": {FileID: "d1", IsDir: true, MTime: 7}},
 	}
-	e, st, _ := outboundEngine(t, c, "Photos", "root1")
+	e, st := mkdirOutEngine(t, c, "sub")
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub",
 		LocalMTime: 100, UnixPerm: 755,
@@ -2322,7 +2322,7 @@ func TestOutboundMkdirReplaySafeAfterLostReply(t *testing.T) {
 // original ErrPathError surfaces and the op stays queued for retry.
 func TestOutboundMkdirPathErrorWithoutExistingDirRequeued(t *testing.T) {
 	c := &pushClient{mkdirErr: actions.ErrPathError} // queryNode returns a zero Node (not a dir)
-	e, st, _ := outboundEngine(t, c, "Photos", "root1")
+	e, st := mkdirOutEngine(t, c, "sub")
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub", LocalMTime: 100,
 	}); err != nil {
@@ -2346,7 +2346,7 @@ func TestOutboundMkdirNoFileIDRecoveredViaQueryNode(t *testing.T) {
 		// Mkdir succeeds but the reply has no file id (mkdirNode unset → zero Node).
 		queryNode: map[string]actions.Node{"sub": {FileID: "d1", IsDir: true, MTime: 7}},
 	}
-	e, st, _ := outboundEngine(t, c, "Photos", "root1")
+	e, st := mkdirOutEngine(t, c, "sub")
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub",
 		LocalMTime: 100, UnixPerm: 755,
@@ -2379,7 +2379,7 @@ func TestOutboundMkdirNoFileIDRecoveryRejectsNonDir(t *testing.T) {
 		// Mkdir succeeds but the reply has no file id; the probe finds a regular FILE at the path.
 		queryNode: map[string]actions.Node{"sub": {FileID: "f1", IsDir: false, MTime: 7}},
 	}
-	e, st, _ := outboundEngine(t, c, "Photos", "root1")
+	e, st := mkdirOutEngine(t, c, "sub")
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub", LocalMTime: 100,
 	}); err != nil {
@@ -2403,7 +2403,7 @@ func TestOutboundMkdirNoFileIDRecoveryRejectsNonDir(t *testing.T) {
 // descendants forever.
 func TestOutboundMkdirNoFileIDUnrecoverableRequeued(t *testing.T) {
 	c := &pushClient{} // Mkdir returns a zero Node (no id); queryNode empty → no recovery
-	e, st, _ := outboundEngine(t, c, "Photos", "root1")
+	e, st := mkdirOutEngine(t, c, "sub")
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub", LocalMTime: 100,
 	}); err != nil {
@@ -2470,7 +2470,11 @@ func TestOutboundMkdirIDRecoveryProbeBrokenRedialsWorker(t *testing.T) {
 	if err := st.PutView(7, store.View{Name: "Photos", NodeID: "root1"}); err != nil {
 		t.Fatalf("PutView: %v", err)
 	}
-	e := New(st, pt, t.TempDir(), "sess", nil)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "Photos", "sub"), 0o755); err != nil {
+		t.Fatalf("seed local dir: %v", err)
+	}
+	e := New(st, pt, root, "sess", nil)
 
 	if _, err := st.Enqueue(store.Op{
 		Type: store.OpMkdir, Direction: store.DirOutbound, ViewID: 7, Path: "sub", LocalMTime: 100,
@@ -3393,4 +3397,15 @@ func TestOutboundUploadModifyNoFileIDKeepsExistingID(t *testing.T) {
 	if len(c.uploads) != 1 {
 		t.Errorf("uploads = %d, want 1", len(c.uploads))
 	}
+}
+
+// mkdirOutEngine is outboundEngine with the local directory an outbound mkdir creates present on
+// disk, as a scan that queued it saw it: a mkdir of a directory gone from disk is dropped instead.
+func mkdirOutEngine(t *testing.T, c *pushClient, dir string) (*Engine, *store.Store) {
+	t.Helper()
+	e, st, viewDir := outboundEngine(t, c, "Photos", "root1")
+	if err := os.MkdirAll(filepath.Join(viewDir, filepath.FromSlash(dir)), 0o755); err != nil {
+		t.Fatalf("seed local dir: %v", err)
+	}
+	return e, st
 }

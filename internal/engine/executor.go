@@ -87,7 +87,9 @@ var errDeadLettered = errors.New("engine: op dead-lettered")
 // replacement op. The node is not absent here, it is merely still queued, so this takes the
 // STILL-QUEUED treatment instead: the op's stuck counter clears (it did leave the queue), its
 // keys block their overlapping successors for this pass so nothing applies past the replacement,
-// and the dependent rename simply re-runs once the replacement has drained.
+// and the dependent rename simply re-runs once the replacement has drained. The replacement keeps
+// the replaced op's seq, so that order holds in every later pass, and a resumed one finds it
+// queued below its cursor and blocks its keys again.
 var errOpReplaced = errors.New("engine: op replaced by a compensating op")
 
 // stuckThreshold is the number of consecutive failed applies after which a queued op is
@@ -274,6 +276,7 @@ func (e *Engine) clearOpFailures(seq uint64) {
 	// converges and later wedges again is a new wedge and deserves the log lines again.
 	delete(e.opWarned, seq)
 	delete(e.opLastReason, seq)
+	delete(e.absenceRevisits, seq)
 }
 
 // carryDoom records that a doomed rename could not have its doom RESOLVED this pass (the
@@ -422,9 +425,15 @@ func (e *Engine) drainQueue(ctx context.Context) error {
 	// One pass = one round of retries for every queued op, which is the unit the absence
 	// corroboration counts its agreeing probes in (absencestreak.go): two path-errors inside
 	// ONE apply are one server condition observed twice, not the repetition a verdict rests on.
-	e.beginDrainPass()
+	// A pass spread over several slices (drainslice.go) is still one round.
+	resume := e.takeDrainResume()
+	if resume == nil || resume.newPass {
+		e.beginDrainPass()
+	}
+	e.drainTiming.begin(e.store)
 	before, beforeBytes, _ := e.progress.snapshot()
-	err := e.drainQueueWindows(ctx)
+	err := e.drainQueueWindows(ctx, resume)
+	e.drainTiming.maybeReport(e.log, e.store, true)
 	// One line per pass that MOVED something, so a long sync leaves a trail in the log an
 	// operator can read after the fact - not only in a `status` they had to be watching.
 	// A pass that applied nothing says nothing, so an idle daemon stays quiet.
@@ -454,17 +463,37 @@ func (e *Engine) drainQueue(ctx context.Context) error {
 // a time, applies each window through drainBatch and advances the cursor past it. It is
 // split out so drainQueue has a single place to run the post-pass quarantine repair, on
 // every exit - including the early returns for a store read failure and a terminal error.
-func (e *Engine) drainQueueWindows(ctx context.Context) error {
+func (e *Engine) drainQueueWindows(ctx context.Context, resume *drainResume) error {
 	var (
-		afterSeq uint64
+		pass     drainResume // where the pass stands: its cursor, end and doom marks
 		firstErr error
 		blocked  blockedKeys
-		dead     deadOutputs
 	)
+	e.drainSlice.end = time.Time{}
+	if resume != nil {
+		var err error
+		if blocked, firstErr, err = e.resumeDrain(ctx, resume); err != nil {
+			return err
+		}
+		pass = *resume
+	}
+	e.startDrainSlice()
 	for {
 		// A streaming cold start hands over what its walk listed since the last window, so the
 		// pass transfers it without waiting for the walk to end (coldstartstream.go).
 		if e.coldIngest != nil && e.coldIngest() {
+			if len(pass.dead.keys)+len(pass.earlier) > 0 {
+				// Cut short with doom marks still owed to ops it has not reached.
+				if yerr := e.yieldDrain(pass); yerr != nil && firstErr == nil {
+					firstErr = yerr
+				}
+			}
+			return firstErr
+		}
+		if e.drainSliceSpent() || (pass.passEnd > 0 && pass.afterSeq >= pass.passEnd) {
+			if yerr := e.yieldDrain(pass); yerr != nil && firstErr == nil {
+				firstErr = yerr
+			}
 			return firstErr
 		}
 		// Read at most one window from the queue rather than the whole backlog: each
@@ -472,17 +501,61 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		// queued. Loading everything here would re-decode the entire remaining queue on
 		// every pass, turning a large backlog into quadratic scanning and unbounded
 		// memory.
-		ops, err := e.store.PendingOpsNFrom(afterSeq, e.limits.DrainBatch)
+		pageStart := time.Now()
+		ops, err := e.store.PendingOpsNFrom(pass.afterSeq, e.limits.DrainBatch)
+		e.drainTiming.observeSince(stagePage, pageStart)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("engine: read queue: %w", err)
 			}
 			return firstErr
 		}
+		if limit := pass.pageLimit(); limit > 0 {
+			for len(ops) > 0 && ops[len(ops)-1].Seq > limit {
+				ops = ops[:len(ops)-1]
+			}
+			if len(ops) == 0 {
+				pass.advance(limit) // nothing is left up to it
+				continue
+			}
+		}
 		if len(ops) == 0 {
 			return firstErr
 		}
-		if err := e.drainBatch(ctx, ops, &blocked, &dead); err != nil {
+		if e.sweepAhead(ops) {
+			if serr := e.maybeSweepVanished(ctx); serr != nil {
+				if isTerminal(serr) {
+					return serr
+				}
+				if firstErr == nil {
+					firstErr = serr
+				}
+			}
+			continue // read the window again: the sweep has likely emptied it
+		}
+		err = e.drainBatch(ctx, ops, &blocked, &pass.dead)
+		e.drainTiming.maybeReport(e.log, e.store, false)
+		if err == nil || !isTerminal(err) {
+			// Between windows, never inside one: the sweep acks ops ahead of the drain, and the
+			// re-check opens its own drain pass.
+			if serr := e.maybeSweepVanished(ctx); serr != nil {
+				if isTerminal(serr) {
+					return serr
+				}
+				if firstErr == nil {
+					firstErr = serr
+				}
+			}
+			if rerr := e.revisitAbsences(ctx); rerr != nil {
+				if isTerminal(rerr) {
+					return rerr
+				}
+				if firstErr == nil {
+					firstErr = rerr
+				}
+			}
+		}
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -498,7 +571,7 @@ func (e *Engine) drainQueueWindows(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return firstErr
 		}
-		afterSeq = ops[len(ops)-1].Seq
+		pass.advance(ops[len(ops)-1].Seq)
 	}
 }
 
@@ -675,6 +748,8 @@ const maxDrainBatch = 256
 // the mark), at which point the ops drain normally again. The suppression is Warned
 // once per absence transition, not per drain.
 func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *blockedKeys, dead *deadOutputs) error {
+	batchStart := time.Now()
+	defer e.drainTiming.observeSince(stageBatch, batchStart)
 	var (
 		wg sync.WaitGroup
 		mu sync.Mutex
@@ -818,6 +893,7 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 		}
 		scheduled = append(scheduled, s)
 		wg.Add(1)
+		dispatched := time.Now()
 		go func(qo store.QueuedOp, s *scheduledOp, preds []*scheduledOp, feeder *scheduledOp, suppress, preBlocked, deadFeeder bool) {
 			defer wg.Done()
 			defer close(s.done)
@@ -827,6 +903,7 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 			if feeder != nil {
 				<-feeder.done
 			}
+			e.drainTiming.observeSince(stagePredWait, dispatched)
 			mu.Lock()
 			if suppress {
 				// The op's view is absent: leave it queued without running it or
@@ -1013,6 +1090,7 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 			// (write, fsync, commit), and with one per worker the worker sits idle through it.
 			// Taken AFTER the predecessors are done, never before: a slot held while waiting on a
 			// predecessor that needs a slot would deadlock the batch.
+			slotWait := time.Now()
 			held := false
 			select {
 			case slots <- struct{}{}:
@@ -1021,7 +1099,10 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 				// applyOp sees the same context and fails at once; it still runs, so the
 				// outcome bookkeeping below stays the one place a failure is recorded.
 			}
+			applyStart := time.Now()
+			e.drainTiming.observe(stageSlotWait, applyStart.Sub(slotWait))
 			err := e.applyOp(ctx, qo)
+			e.drainTiming.observeSince(stageApply, applyStart)
 			if held {
 				<-slots
 			}
@@ -1032,8 +1113,8 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 				return
 			}
 			if errors.Is(err, errOpReplaced) {
-				// The op left the queue but its node did not: a compensating op enqueued in the
-				// same transaction places it at the same output key. So it takes the STILL-QUEUED
+				// The op left the queue but its node did not: a compensating op put in its place
+				// in the same transaction places it at the same output key. So it takes the STILL-QUEUED
 				// treatment - stuck counter cleared (this op is gone), keys blocked so its
 				// overlapping successors skip this pass rather than applying past a node that has
 				// not landed yet, and NO dead mark, since the doom would drop a dependent rename
@@ -1059,6 +1140,8 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 			// stuck counter so one that never converges surfaces in `status` instead of
 			// retrying invisibly forever.
 			e.noteOpFailure(qo, err)
+			// It RAN, so it may join the absence re-check (absencerevisit.go).
+			e.noteAbsenceRevisit(qo, err)
 			mu.Lock()
 			if firstErr == nil {
 				firstErr = err
@@ -1068,7 +1151,9 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 		}(qo, s, preds, feeder, suppress, preBlocked, deadFeeder)
 	}
 	wg.Wait()
+	settleStart := time.Now()
 	e.settleBatchOutcomes(scheduled, blocked, dead, outputKey)
+	e.drainTiming.observeSince(stageSettle, settleStart)
 	return firstErr
 }
 
@@ -1321,11 +1406,11 @@ func (e *Engine) applyOp(ctx context.Context, qo store.QueuedOp) error {
 				IsDir:        true,
 				ServerSyncID: op.ServerSyncID,
 			}
-			if ackErr := e.deadLetterCompensateAndAck(op, qo.Seq,
+			if ackErr := e.deadLetterAndReplace(op, qo.Seq,
 				"inbound download addressed a node the server holds as a directory"+
 					"; re-requested the node as an inbound mkdir"+
 					"; the directory's server subtree is NOT re-requested and stays missing from this replica until a cold start",
-				&comp, nil); ackErr != nil {
+				comp); ackErr != nil {
 				// A store-level record+ack failure can be ENOSPC on a full disk: latch it so
 				// `status` shows `Disk: full` instead of retrying silently, mirroring every
 				// other drop arm here. The returned error is unchanged.

@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -234,6 +235,9 @@ func enqueueTx(tx *bolt.Tx, enc []byte) (uint64, error) {
 	if err := q.Put(encodeUint64(seq), enc); err != nil {
 		return 0, fmt.Errorf("store: enqueue %d: %w", seq, err)
 	}
+	if err := touchInboundTx(tx, enc); err != nil {
+		return 0, err
+	}
 	return seq, nil
 }
 
@@ -269,12 +273,21 @@ func (s *Store) Enqueue(op Op) (uint64, error) {
 // absent seq is a no-op, matching bbolt's Delete semantics; this lets the
 // dispatcher confirm a processed op without racing its own concurrent drain.
 func (s *Store) Ack(seq uint64) error {
-	return s.update(func(tx *bolt.Tx) error {
-		if err := tx.Bucket(bucketQueue).Delete(encodeUint64(seq)); err != nil {
-			return fmt.Errorf("store: ack %d: %w", seq, err)
+	return s.update(func(tx *bolt.Tx) error { return ackTx(tx, seq) })
+}
+
+// ackTx is Ack's body, shared with SettleRemove.
+func ackTx(tx *bolt.Tx, seq uint64) error {
+	q := tx.Bucket(bucketQueue)
+	if raw := q.Get(encodeUint64(seq)); raw != nil {
+		if err := touchInboundTx(tx, raw); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	if err := q.Delete(encodeUint64(seq)); err != nil {
+		return fmt.Errorf("store: ack %d: %w", seq, err)
+	}
+	return nil
 }
 
 // PendingLen returns the number of operations currently queued.
@@ -471,6 +484,9 @@ func (s *Store) quarantineCorruptQueueRecords(corrupt []corruptQueueRecord) {
 				return nil
 			}
 			dropped = true
+			if err := touchInboundTx(tx, nil); err != nil {
+				return err
+			}
 			if _, err := recordDeadLetterTx(tx, enc); err != nil {
 				return err
 			}
@@ -497,6 +513,36 @@ func (s *Store) quarantineCorruptQueueRecords(corrupt []corruptQueueRecord) {
 	}
 }
 
+// QueuedOpsBySeq returns the queued operations with the given seqs, in ascending seq
+// order, by point lookup in one read transaction: its cost follows len(seqs), not the
+// queue depth. A seq no longer queued is omitted, and so is one whose record does not
+// decode; quarantining that record is left to the next full read, as this lookup is a
+// status helper that must not write.
+func (s *Store) QueuedOpsBySeq(seqs []uint64) ([]QueuedOp, error) {
+	sorted := slices.Clone(seqs)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	var out []QueuedOp
+	err := s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		for _, seq := range sorted {
+			k := encodeUint64(seq)
+			raw := b.Get(k)
+			if raw == nil {
+				continue
+			}
+			if qo, bad := decodeQueueRecord(k, raw); bad == nil {
+				out = append(out, qo)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: look up queued ops: %w", err)
+	}
+	return out, nil
+}
+
 // HasQueuedOps reports whether the durable queue holds at least one record.
 //
 // It answers the second half of "is there work tied to the current on-disk
@@ -516,4 +562,22 @@ func (s *Store) HasQueuedOps() (bool, error) {
 		return false, fmt.Errorf("store: check for queued ops: %w", err)
 	}
 	return any, nil
+}
+
+// LastQueuedSeq returns the newest queued op's sequence, or 0 when the queue is empty. Later ops
+// always sort after it: sequences are never reused. A malformed key is stepped over, as every reader
+// does: taken for an empty queue, it would make a sliced drain start from the head every time.
+func (s *Store) LastQueuedSeq() (uint64, error) {
+	var seq uint64
+	err := s.view(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bucketQueue).Cursor()
+		for k, _ := c.Last(); k != nil; k, _ = c.Prev() {
+			var ok bool
+			if seq, ok = decodeUint64OK(k); ok {
+				return nil
+			}
+		}
+		return nil
+	})
+	return seq, err
 }

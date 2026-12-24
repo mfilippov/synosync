@@ -115,7 +115,7 @@ One section per package, including the bug history each rule encodes. `internal/
   full-DER `sha256:` compatibility, enforced via `VerifyConnection` so resumed
   handshakes are covered; `ErrPinMismatch`), `session.go` (`Session`, the
   single authenticated connect primitive; stdlib TLS 1.2 floor is intentional),
-  `pool.go` (event session + 2-4 workers over an injected
+  `pool.go` (event session + 2-8 workers over an injected
   `Connector`; `Acquire`/`Event`/`Replace`/`ReplaceEvent`; terminal pauses:
   `ErrPoolPaused` on 8193, `ErrPoolClientRejected` on 20481, reason exposed via
   `PauseReason`; per-streak reconnect logging and `Reconnecting()` for status).
@@ -275,6 +275,11 @@ legitimately touch the store while one runs (the status scan, an IPC handler) an
 blocking on the writer lock is correct for them. A nested READ is guarded too,
 and is the more dangerous half: it only deadlocks when the batch's commit has to
 remap a grown file, so it survives testing and surfaces under load.
+
+`Store.SettleRemove` (`settle.go`) is the other way to share a commit: finished removes
+arrive one by one from parallel workers, so the calls that come in during one commit form
+the next. Each drops its baseline and acks its op in one transaction and returns only once
+that is durable. Two commits of 4.3 ms per remove had capped a mass delete at ~115/s.
 
 
 ## `internal/fsutil`

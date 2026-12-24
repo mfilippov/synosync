@@ -73,6 +73,8 @@ type Client struct {
 	// profileDigest is the digest the last long_poll reply carried, sent back on the next one
 	// (see LongPoll). Empty until the first reply.
 	profileDigest string
+	// turnTimer times the turns for the debug log; nil = off.
+	turnTimer *TurnTimer
 }
 
 // NewClient returns a Client that issues actions over sess, presenting session as
@@ -167,6 +169,7 @@ func (c *Client) doIdle(ctx context.Context, action string, params *sproto.Map, 
 	stop := netctx.Watch(ctx, c.conn.NetConn())
 	defer stop()
 	req := buildRequest(action, c.session, c.identity, params)
+	defer c.turnTimer.start(ctx, action)()
 	// The turn that POISONS the connection carries the ErrConnBroken sentinel too, not just the
 	// wrapped network error. Only the turns AFTER it used to match the sentinel (the c.broken
 	// refusal above), so the first mid-I/O failure - the one that actually broke the socket -
@@ -316,7 +319,37 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	// condition used to carry) handed the caller a keep-alive as the reply, and the oversize arm
 	// deliberately does not poison, so one such frame put a session one reply behind back into the
 	// pool. Alignment was never the issue: the reply the server still owes is.
-	for i := 0; err == nil && isKeepAlive(resp) && i < maxSkippedKeepAlives; i++ {
+	//
+	// The bound counts keep-alives with no request-body progress BETWEEN them, not keep-alives
+	// per turn. The two-frame upload turns read this reply concurrently with the body write, and
+	// a live DSM keeps interleaving keep-alives while it receives a multi-GiB body, so a plain
+	// per-turn count failed every upload whose transfer outlasted nine keep-alive intervals - and
+	// resume_upload re-pushes whole-file, so the retry failed the same way, forever. A peer still
+	// draining the body is live; only keep-alives the body did not move between are counted, so
+	// the bound still applies in full once the body is done (and to every single-frame turn,
+	// whose guard sees no writes at all). The loop stays bounded: the body is finite.
+	//
+	// An unfinished body is given up only once the count AND the idle budget are spent without
+	// progress (keepAliveGrace). The count alone is ~16 s, less than a live connection may take over
+	// one write chunk; and the idle watchdog cannot judge it, since every keep-alive re-arms it.
+	//
+	// Once the body is written whole the bound is the count AND postBodyGrace for its size, both
+	// spent: the DSM answers a multi-GiB upload only after processing the received file, and
+	// keeps sending keep-alives meanwhile - a live 6 GB upload ran past the bare count's ~16 s
+	// on every attempt. A turn with no body has no grace, so its bound is the count alone.
+	start := time.Now()
+	skipped, streak := 0, 0
+	mark := guard.writes()
+	moved := start
+	for err == nil && isKeepAlive(resp) {
+		if w := guard.writes(); w != mark {
+			mark, streak, moved = w, 0, time.Now()
+		}
+		if streak >= maxSkippedKeepAlives && time.Since(moved) >= guard.keepAliveGrace() {
+			break
+		}
+		streak++
+		skipped++
 		resp, oversize, err = c.conn.ReadCappedResponseWith(maxReplyInlineBinary, guard.wrap)
 	}
 	// Join the watchdog before reading its verdict, so a guard that fires in the
@@ -332,24 +365,49 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	// so a stale frame becomes the commit evidence for a mutation it does not answer. That is the
 	// reply-evidence doctrine subverted silently, which is worse than the flood it came from.
 	if err == nil && isKeepAlive(resp) {
-		return resp, oversize, guard.stalled(), errKeepAliveFlood
+		// The counts and the elapsed time are the measurement: they state the server's
+		// actual keep-alive cadence on the turn that hit the bound.
+		return resp, oversize, guard.stalled(), fmt.Errorf("%w (%d skipped over %s, the last %d with no request-body progress, for %s after a complete %d-byte body)",
+			errKeepAliveFlood, skipped, time.Since(start).Round(time.Second), streak,
+			time.Since(moved).Round(time.Second), guard.completedBody())
 	}
 	return resp, oversize, guard.stalled(), err
 }
 
 // errKeepAliveFlood reports that a reply read stepped over maxSkippedKeepAlives unsolicited
-// frames and still had no reply. It is not a malformed REPLY (nothing was read to malform) and
-// not a transport failure: it is a protocol-STATE verdict, and the only cure is a fresh
-// connection, so every caller turns it into a poisoned session. A conforming DSM keep-alives on
-// its own 150s cadence and cannot produce it; a peer flooding the connection can.
+// frames with no request-body progress between them and still had no reply. It is not a
+// malformed REPLY (nothing was read to malform) and not a transport failure: it is a
+// protocol-STATE verdict, and the only cure is a fresh connection, so every caller turns it into
+// a poisoned session.
 var errKeepAliveFlood = errors.New("actions: no reply after the keep-alive limit; the connection is one reply behind")
 
 // maxSkippedKeepAlives bounds how many unsolicited frames one reply read will step
-// over. Keep-alives arrive on the server's own schedule (the `alive` interval, 150s
-// by default), so more than a couple ahead of a single reply is not liveness traffic
-// but a peer flooding the connection; the bound turns that into an ordinary
-// malformed-reply rejection instead of an unbounded loop.
+// over while the request body makes no progress (readCappedReplyGuarded resets the
+// count whenever the body moved). Keep-alives arrive on the server's own schedule,
+// so a run of them with nothing else happening is not liveness traffic but a peer
+// that will not answer; the bound turns that into an ordinary rejection instead of
+// an unbounded loop. The cadence is not measured; errKeepAliveFlood's message
+// carries the count and elapsed time when the bound is hit.
 const maxSkippedKeepAlives = 8
+
+// postBodyMinRate is the slowest rate, in bytes per second, at which the server is assumed to
+// process a received upload body before it replies; postBodyGrace derives the wait from it. A
+// var so tests can shrink the grace.
+var postBodyMinRate uint64 = 16 << 20
+
+// postBodyGrace is how long after the last body write a reply read keeps stepping over
+// keep-alives once the body was written WHOLE: its size at postBodyMinRate, so a 6 GB upload may
+// take ~6 minutes to be answered, capped at maxPostBodyGrace. A body that stopped midway gets
+// the idle budget instead (keepAliveGrace): that peer is not processing. It is still a
+// bound - only keep-alives are stepped over meanwhile, and the idle watchdog ends a peer that
+// sends nothing at all.
+func postBodyGrace(bodyBytes uint64) time.Duration {
+	return min(maxPostBodyGrace, time.Duration(float64(bodyBytes)/float64(postBodyMinRate)*float64(time.Second)))
+}
+
+// maxPostBodyGrace caps postBodyGrace, so a huge image cannot hold a worker for hours of
+// keep-alives.
+const maxPostBodyGrace = 30 * time.Minute
 
 // isKeepAlive reports whether a decoded frame is the server's unsolicited
 // keep-alive rather than a reply to the turn in flight.

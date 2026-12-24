@@ -156,6 +156,23 @@ func (e *Engine) markSynced(viewID uint64, path string, mutate func(*store.Basel
 // filepath.IsLocal ignores symlinks and the engine never creates them - a symlink in
 // the tree could only redirect an apply outside the sync root.
 func (e *Engine) abs(viewID uint64, relPath string) (string, error) {
+	name, err := e.viewComponent(viewID)
+	if err != nil {
+		return "", err
+	}
+	rel, err := relComponent(viewID, relPath)
+	if err != nil {
+		return "", err
+	}
+	if err := e.noSymlinkEscape(name, rel); err != nil {
+		return "", err
+	}
+	return filepath.Join(e.syncRoot, name, rel), nil
+}
+
+// viewComponent is abs's lexical half for the view: its directory under the sync root, empty under
+// a flat layout.
+func (e *Engine) viewComponent(viewID uint64) (string, error) {
 	v, err := e.store.GetView(viewID)
 	if err != nil {
 		return "", fmt.Errorf("resolve view %d: %w", viewID, err)
@@ -194,6 +211,11 @@ func (e *Engine) abs(viewID uint64, relPath string) (string, error) {
 			return "", fmt.Errorf("%w: view %d name %q does not map to a subdirectory", errRejectedPath, viewID, name)
 		}
 	}
+	return name, nil
+}
+
+// relComponent is abs's lexical half for the path within the view.
+func relComponent(viewID uint64, relPath string) (string, error) {
 	rel := filepath.FromSlash(relPath)
 	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." || strings.IndexByte(rel, 0) >= 0 {
 		return "", fmt.Errorf("%w: path %q in view %d escapes the view root", errRejectedPath, relPath, viewID)
@@ -208,10 +230,7 @@ func (e *Engine) abs(viewID uint64, relPath string) (string, error) {
 		return "", fmt.Errorf("%w: path %q in view %d cannot be represented verbatim on this host",
 			errRejectedPath, relPath, viewID)
 	}
-	if err := e.noSymlinkEscape(name, rel); err != nil {
-		return "", err
-	}
-	return filepath.Join(e.syncRoot, name, rel), nil
+	return rel, nil
 }
 
 // noSymlinkEscape walks the on-disk components of syncRoot/name/rel and refuses the
@@ -232,12 +251,12 @@ func (e *Engine) noSymlinkEscape(name, rel string) error {
 // symlinkMemo is the set of absolute path prefixes a single scan pass has already Lstat'ed
 // and proven to be existing non-symlink components. A nil map disables memoization.
 //
-// scanView calls noSymlinkEscape for EVERY entry it surfaces, and each call re-walks the
-// entry's whole ancestor chain: O(entries × depth) Lstat syscalls every scan interval, with
-// the shallow directories of a deep tree re-stat'ed thousands of times per pass.
-// WalkDir is parents-first, so a directory's own check has already proven every
-// ancestor by the time its children are visited - the memo turns the repeat proof into a map
-// hit and leaves ~one Lstat per NEW component per pass.
+// Without one, a check per entry re-walks the entry's whole ancestor chain: O(entries ×
+// depth) Lstat syscalls every scan interval, with the shallow directories of a deep tree
+// re-stat'ed thousands of times per pass. WalkDir is parents-first, so a directory's own
+// check has already proven every ancestor by the time its children are visited - the memo
+// turns the repeat proof into a map hit. (scanView itself uses the narrower per-listing form,
+// noSymlinkEscapeListed, whose memo is scoped to one directory's run.)
 //
 // A cached proof may NOT stand in for the checked path's immediate parent, and
 // noSymlinkEscapeMemo therefore always Lstats it afresh. WalkDir proves a directory in its
@@ -274,7 +293,43 @@ func (e *Engine) noSymlinkEscapeMemo(name, rel string, memo symlinkMemo) error {
 	// the final component (the entry itself) and the parent it hangs off are always
 	// Lstat'ed afresh - see symlinkMemo for the swapped-before-descent case that depends
 	// on it.
-	memoDepth := len(comps) - 2
+	return e.checkComponents(comps, len(comps)-2, memo)
+}
+
+// noSymlinkEscapeListed is the scan's per-entry form of noSymlinkEscapeMemo, for an entry
+// the walk has just LISTED. It costs no Lstat per file: ~one Lstat chain per directory.
+//
+// listing is a memo the caller resets whenever the walk moves to another directory (scanView
+// does, via symlinkMemoDir), so a proof in it was taken during the CURRENT directory's run -
+// after the ReadDir that produced this entry. That is what lets it stand in for the immediate
+// parent too, which a pass-wide memo may not (symlinkMemo): the swap it guards against
+// happens between a directory's own callback and its ReadDir, and the first entry of the run
+// re-proves the whole chain after both. A swap later in the run cannot change the names the
+// ReadDir already returned; a subdirectory listed through it is caught by that
+// subdirectory's own run, which re-proves the chain again.
+//
+// The entry itself is Lstat'ed only when the walk listed it as a directory, so one swapped for
+// a link is not surfaced as a local directory. Any other entry needs no stat here: the walk
+// already refused a redirecting entry type (pathRedirects on the DirEntry type), nothing
+// traverses a file, and its bytes are read only through openUploadSource's component-by-
+// component no-follow open. On a tree of millions of files the per-entry pair of Lstats this
+// replaces was most of the walk: each one is an open and a close on Windows.
+func (e *Engine) noSymlinkEscapeListed(name, rel string, isDir bool, listing symlinkMemo) error {
+	comps := append(splitComponents(name), splitComponents(rel)...)
+	ancestors := len(comps) - 1
+	if ancestors < 0 {
+		return nil // the sync root itself, which is never inspected
+	}
+	if !isDir {
+		comps = comps[:ancestors]
+	}
+	return e.checkComponents(comps, ancestors, listing)
+}
+
+// checkComponents Lstats the sync-root-relative components in order, each joined onto the
+// previous, and refuses the first one that redirects. The first memoDepth components may be
+// served from memo (nil disables it); only existing directories are recorded in it.
+func (e *Engine) checkComponents(comps []string, memoDepth int, memo symlinkMemo) error {
 	cur := e.syncRoot
 	for i, c := range comps {
 		cur = filepath.Join(cur, c)

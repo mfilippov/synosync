@@ -51,6 +51,9 @@ func (s *Store) DropSubtree(viewID uint64, match func(path string, isDir bool) b
 			}
 			isDir := op.Type == OpMkdir || op.IsDir
 			if match(op.Path, isDir) || (op.NewPath != "" && match(op.NewPath, isDir)) {
+				if err := touchInboundTx(tx, raw); err != nil {
+					return err
+				}
 				seqs = append(seqs, append([]byte(nil), k...))
 			}
 		}

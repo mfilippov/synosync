@@ -758,7 +758,7 @@ func TestConfigSetLimitInt64Key(t *testing.T) {
 }
 
 // TestConfigSetLimitOutOfRangeNotPersisted confirms a limit value that fails
-// Config.Validate (workers outside [2,4]) is rejected and not persisted.
+// Config.Validate (workers outside [2,8]) is rejected and not persisted.
 func TestConfigSetLimitOutOfRangeNotPersisted(t *testing.T) {
 	path := setupCLI(t, &fakePrompter{})
 	seedConfig(t, path, nil)

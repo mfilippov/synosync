@@ -34,6 +34,10 @@ import (
 // dropped. An inconclusive probe (a transient/timeout) leaves the op queued to retry.
 func (e *Engine) handleVanishedUpload(ctx context.Context, qo store.QueuedOp) error {
 	op := qo.Op
+	if op.FileID == "" {
+		// Its never-uploaded siblings, if any, are cheaper to settle in bulk (vanishedsweep.go).
+		e.wantVanishedSweep()
+	}
 	diverged, err := e.serverDivergedForVanishedUpload(ctx, op)
 	if err != nil {
 		// Inconclusive (a timeout or a broken connection re-dialed by WithWorker): leave the op
@@ -49,8 +53,9 @@ func (e *Engine) handleVanishedUpload(ctx context.Context, qo store.QueuedOp) er
 		return e.funnelUploadConflict(qo)
 	}
 	// No new server version: the vanish is a genuine local delete. Drop the op and reconcile the
-	// pending baseline so the next scan propagates the deletion.
-	e.log.Warn("engine: upload source vanished before apply; dropping op and reconciling baseline",
+	// pending baseline so the next scan propagates the deletion. A mass local delete drops these by
+	// the million, so each is a debug line and the drain timing line reports how many.
+	e.log.Debug("engine: upload source vanished before apply; dropping op and reconciling baseline",
 		"view", op.ViewID, "path", op.Path, "file_id", op.FileID)
 	if rerr := e.resolveVanishedUpload(op); rerr != nil {
 		return rerr
@@ -58,6 +63,7 @@ func (e *Engine) handleVanishedUpload(ctx context.Context, qo store.QueuedOp) er
 	if ackErr := e.store.Ack(qo.Seq); ackErr != nil {
 		return fmt.Errorf("engine: ack vanished upload %d: %w", qo.Seq, ackErr)
 	}
+	e.drainTiming.vanishedDropped.Add(1)
 	return errDeadLettered
 }
 
@@ -145,10 +151,20 @@ func (e *Engine) serverDivergedForVanishedUpload(ctx context.Context, op store.O
 				if !ok {
 					return errNoOutbound
 				}
+				if op.FileID == "" {
+					// A fresh create: its walk asks only whether paths are occupied, so it reuses
+					// same-pass ANCESTOR answers; op.Path is still probed fresh (absenceprobecache.go).
+					pc = e.newCachedAbsenceClient(pc, viewID, op.Path)
+				}
 				gone, moved, cerr := resolveServerNodeAbsence(ctx, pc, e, viewID, op.Path, op.FileID)
 				if cerr == nil && (gone || moved) {
 					diverged = false
 					return nil
+				}
+				if errors.Is(cerr, errAbsenceInconclusive) {
+					// Keep the probe's own sentinel (the callers classify it) and say the absence is
+					// still being corroborated, so the drain re-checks it inside the span.
+					return fmt.Errorf("%w: %w", qerr, cerr)
 				}
 				return qerr
 			}

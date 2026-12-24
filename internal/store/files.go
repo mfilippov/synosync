@@ -424,6 +424,52 @@ func (s *Store) ScanBaselinesForView(viewID uint64, fn func(PathBaseline) error)
 	return skipped, err
 }
 
+// CountBaselinesInState counts viewID's baselines recorded in state, calling check every
+// countCheckEvery records so the caller can stop the walk (a non-nil error from check
+// stops it and is returned).
+//
+// It is the `status` unresolved count, an O(view) walk run on every cache refill, and the
+// expensive part of ScanBaselinesForView there is decoding records the count discards. A
+// record whose value lacks the quoted state literal cannot decode to that state (the
+// encoder writes the string verbatim), so only the few that contain it are decoded, and
+// counted when the decode agrees. A non-candidate record is not decoded, so the returned
+// skipped lists only undecodable CANDIDATES: corruption elsewhere in the view goes
+// unreported here and surfaces in the scans that decode every record.
+func (s *Store) CountBaselinesInState(viewID uint64, state BaselineState, check func() error) (n int, skipped []string, err error) {
+	prefix := viewPrefix(viewID)
+	needle, err := json.Marshal(state)
+	if err != nil {
+		return 0, nil, fmt.Errorf("store: encode state %q: %w", state, err)
+	}
+	err = s.view(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bucketFiles).Cursor()
+		walked := 0
+		for k, raw := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, raw = c.Next() {
+			if walked++; walked%countCheckEvery == 0 {
+				if err := check(); err != nil {
+					return err
+				}
+			}
+			if !bytes.Contains(raw, needle) {
+				continue
+			}
+			var b Baseline
+			if err := json.Unmarshal(raw, &b); err != nil {
+				skipped = append(skipped, string(k[len(prefix):]))
+				continue
+			}
+			if b.State == state {
+				n++
+			}
+		}
+		return check()
+	})
+	return n, skipped, err
+}
+
+// countCheckEvery is how many records CountBaselinesInState walks between check calls.
+const countCheckEvery = 4096
+
 // ScanBaselinesUnderPrefix streams the baselines of view recorded strictly beneath dir -
 // the paths beginning with dir + "/" - to fn in ascending path order within a single read
 // transaction. It is ScanBaselinesForView narrowed by a second cursor prefix: the composite

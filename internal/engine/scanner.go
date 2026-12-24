@@ -63,7 +63,8 @@ type fileIdent struct{ dev, ino uint64 }
 // The batch bounds STATS ONLY. Both walks hash whole files inside the same callback, so a batch of
 // them would be 64 full-file hashes - minutes on a media tree, i.e. the window this guard exists to
 // close. Each hashing branch therefore takes its own unconditional check immediately before reading
-// the file, which is what actually bounds the abort to one in-flight hash.
+// (scanView: before dispatching to its hash pool, whose readers re-check before
+// every read), which is what actually bounds the abort.
 const scanCtxCheckEvery = 64
 
 // beforeHashHook is invoked by both walk+hash units immediately before they read a file's
@@ -80,6 +81,9 @@ type scanHint struct {
 	size  int64
 	mtime int64
 	hash  string
+	// periodic marks a file in this pass's share of the periodic full re-hash (rehashSlice):
+	// it is re-read even when (size, mtime) match, and counted as such in the scan stats.
+	periodic bool
 }
 
 // scanView walks the view's on-disk directory (syncRoot/<viewDir>, the view name or its
@@ -150,12 +154,10 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	// so a plain bool is enough): every entry beneath one symlinked component would otherwise
 	// log the same diagnostic.
 	symlinkEscapeWarned := false
-	// Per-pass memo of path prefixes already proven symlink-free, so the per-entry
-	// noSymlinkEscape check below costs ~one Lstat per NEW component instead of re-walking
-	// every entry's whole ancestor chain. WalkDir is parents-first and
-	// its callback is sequential, so a plain map needs no lock and is always populated before
-	// the children that reuse it. Dropped with this call, so a mid-pass symlink swap is caught
-	// by the next scan (see symlinkMemo).
+	// Memo of path prefixes proven symlink-free during the CURRENT directory's run (reset with
+	// symlinkMemoDir below), so the per-entry noSymlinkEscapeListed check costs ~one Lstat chain
+	// per directory instead of a pair of Lstats per entry. WalkDir's callback is sequential, so
+	// a plain map needs no lock.
 	symlinkOK := make(symlinkMemo)
 	// Per-pass, lazily built index of the view's baseline FOLD keys, consulted by
 	// protectReplacedTracked's case-variant fallback. Built at most once per scan and only if a
@@ -166,7 +168,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	// before that descent must not be reused for the entries the descent produced: dropping
 	// the memo whenever the walk moves to another directory makes the first entry of every
 	// directory re-Lstat the whole ancestor chain, including the directory just descended
-	// into (noSymlinkEscapeMemo re-Lstats each entry's immediate parent on top of that).
+	// into - after its ReadDir, which is what lets the rest of the run reuse that proof.
 	symlinkMemoDir := ""
 	// scanned counts the entries the callback has seen, so the ctx check below costs one
 	// atomic-ish read per scanCtxCheckEvery entries rather than one per entry: on a tree of
@@ -175,9 +177,78 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 	// that many stats. Batching alone is NOT enough: the hashing branch below reads a whole
 	// file inside this same callback, so a batch of scanCtxCheckEvery would be that many FULL
 	// FILE HASHES on a full-rehash pass - minutes on a media tree, the very window this check
-	// exists to close. The hash branch therefore checks unconditionally on its own, which is
-	// what bounds the latency to the stats of one batch plus at most one in-flight hash.
+	// exists to close. The hash branch therefore checks unconditionally before each dispatch, and
+	// the pool checks before each open and each read (scanHashBufSize), which bounds the latency
+	// to the stats of one batch plus the pool's in-flight reads (scanhash.go).
 	scanned := 0
+	stats := newScanStats()
+	// applyHash folds one pool result into the scan, on the walk goroutine (scanhash.go).
+	applyHash := func(r scanHashResult) {
+		switch {
+		case r.cancelled:
+			// Nothing to record: the scan fails on ctx.Err() after the pool is joined.
+		case r.openErr != nil:
+			oerr := r.openErr
+			if errors.Is(oerr, errUploadSourceGone) {
+				// The walk saw a regular file here, but the no-follow open found it gone,
+				// swapped, or no longer regular - a race between readdir and open. Record the
+				// path as unreadable rather than silently omitting it: omission alone would let
+				// local reconcile mistake the race for a deletion and push a spurious OpRemove.
+				// Marked unreadable, the path is treated as still-present and left
+				// for the next scan to reconcile against the settled on-disk reality.
+				unreadable[r.rel] = true
+				return
+			}
+			if pathVerifyUnsupported(oerr) {
+				// Windows-only: the sync root sits on a filesystem that cannot resolve a handle
+				// to a canonical path (GetFinalPathNameByHandle → ERROR_INVALID_PARAMETER /
+				// ERROR_NOT_SUPPORTED - some redirector/FUSE mounts), so the no-follow open's
+				// symlink-redirect security check cannot run and every source open fails
+				// closed. Marking the path unreadable already keeps reconcile from
+				// misreading the whole view as a mass deletion (uploads simply stall), but every
+				// file would otherwise emit the generic "unreadable file" Warn below - a per-file
+				// Warn-wall every scan. Collapse it to one clear once-per-view diagnostic; the
+				// capability gap is a static property of the mount, re-probed on daemon restart.
+				if !e.pathVerifyWarned[viewID] {
+					e.pathVerifyWarned[viewID] = true
+					e.log.Warn("engine: filesystem does not support path verification; view uploads disabled",
+						"view", viewID, "path", r.abs, "err", oerr)
+				}
+				unreadable[r.rel] = true
+				return
+			}
+			// Any other open failure is local to this one entry - most notably EACCES on a
+			// file the process cannot read (one owned by another user, or sitting behind a
+			// component without the needed permission). Aborting the whole scan here would
+			// fail the entire view scan, and because the same file fails identically every
+			// pass it would wedge ALL outbound sync (creates, modifies, deletes, moves) for
+			// the view indefinitely. Treat it like a transient unreadable source instead: log,
+			// mark the path present-but-unread (so reconcile does not mistake it for a
+			// deletion and push a spurious remove), and continue. A genuinely view-wide
+			// failure (the walk root or a subdirectory unreadable) still surfaces through the
+			// walk's err!=nil callback path.
+			e.log.Warn("engine: scan skipping unreadable file", "path", r.abs, "err", oerr)
+			unreadable[r.rel] = true
+		case r.hashErr != nil:
+			// A read error partway through hashing (an IO error, or the file truncated/locked
+			// mid-read) is likewise local to this entry. Skip it as unreadable rather than
+			// failing the whole view scan, for the same wedge-avoidance reason as the open
+			// failure above.
+			e.log.Warn("engine: scan skipping file that failed to hash", "path", r.abs, "err", r.hashErr)
+			unreadable[r.rel] = true
+		default:
+			stats.hashed(r.reason, r.fi.Size())
+			stats.maybeReport(e, viewID, scanned, r.rel)
+			entries[r.slot] = scanEntry{
+				relPath:  r.rel,
+				size:     r.fi.Size(),
+				mtime:    r.fi.ModTime().Unix(),
+				unixPerm: modeToDecimal(r.fi.Mode()),
+				md4:      r.sum,
+			}
+		}
+	}
+	pool := e.startScanHashPool(ctx, e.scanHashWorkers())
 	start := viewAbs
 	if under != "" {
 		start = filepath.Join(viewAbs, filepath.FromSlash(under))
@@ -190,6 +261,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
+			stats.maybeReport(e, viewID, scanned, "")
 		}
 		scanned++
 		if err != nil {
@@ -332,7 +404,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			symlinkMemoDir = parent
 			clear(symlinkOK)
 		}
-		if symErr := e.noSymlinkEscapeMemo(name, rel, symlinkOK); symErr != nil {
+		if symErr := e.noSymlinkEscapeListed(name, rel, d.IsDir(), symlinkOK); symErr != nil {
 			unreadable[relSlash] = true
 			// One Warn per scan pass, not per entry: the symlinked component is shared by every
 			// path beneath it, so a per-entry Warn would be a log wall over the whole view (and
@@ -390,9 +462,20 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			// above still ran before this branch; skipping the open only forgoes the per-open
 			// no-follow recheck, which a swap would expose to the next full pass, never to a
 			// content read here. size/mtime/perm come from the d.Info() lstat already done above.
+			reason := hashFull
 			if hints != nil {
-				if h, ok := hints[normpath.Key(relSlash)]; ok &&
-					h.hash != "" && info.Size() == h.size && info.ModTime().Unix() == h.mtime {
+				h, ok := hints[normpath.Key(relSlash)]
+				switch {
+				case !ok || h.hash == "":
+					reason = hashUntracked
+				case info.Size() != h.size || info.ModTime().Unix() != h.mtime:
+					reason = hashChanged
+				case h.periodic:
+					reason = hashPeriodic
+				default:
+					reason = hashNone
+				}
+				if reason == hashNone {
 					entries = append(entries, scanEntry{
 						relPath:  relSlash,
 						size:     info.Size(),
@@ -403,7 +486,7 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 					return nil
 				}
 			}
-			// Open and hash through the SAME no-follow, nonblocking descriptor the upload path
+			// The pool opens and hashes through the SAME no-follow, nonblocking descriptor the upload path
 			// uses (openUploadSource), reading size/mtime/hash from that descriptor rather than
 			// re-opening by name. d.Info() above is an lstat-time check; a name-based reopen
 			// (os.Open) afterwards leaves a TOCTOU window: a swap to a FIFO would block the open
@@ -413,78 +496,22 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 			// regular-file check rejects it; O_NOFOLLOW refuses every symlinked component) and
 			// maps a vanished/swapped source to errUploadSourceGone - which here means "skip this
 			// entry; the next scan reconciles the new on-disk reality".
-			// About to read the whole file. The batched check above can be scanCtxCheckEvery
-			// hashes behind, so check unconditionally here: this is what actually bounds a
-			// shutdown or pause to ONE in-flight hash on a full-rehash pass instead of a
-			// batch of them.
+			// About to hand the file to the hash pool. The batched check above can be
+			// scanCtxCheckEvery entries behind, so check unconditionally here: together with the
+			// worker's own check before it opens and the reader's before every read,
+			// this is what bounds a shutdown or pause to the pool's in-flight reads instead of a
+			// batch of whole files. beforeHashHook runs here, on the walk goroutine, so a test
+			// sees the dispatch order and needs no lock.
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
 			if beforeHashHook != nil {
 				beforeHashHook()
 			}
-			f, fi, oerr := e.openUploadSource(p)
-			if oerr != nil {
-				if errors.Is(oerr, errUploadSourceGone) {
-					// The walk saw a regular file here, but the no-follow open found it gone,
-					// swapped, or no longer regular - a race between readdir and open. Record the
-					// path as unreadable rather than silently omitting it: omission alone would let
-					// local reconcile mistake the race for a deletion and push a spurious OpRemove.
-					// Marked unreadable, the path is treated as still-present and left
-					// for the next scan to reconcile against the settled on-disk reality.
-					unreadable[relSlash] = true
-					return nil
-				}
-				if pathVerifyUnsupported(oerr) {
-					// Windows-only: the sync root sits on a filesystem that cannot resolve a handle
-					// to a canonical path (GetFinalPathNameByHandle → ERROR_INVALID_PARAMETER /
-					// ERROR_NOT_SUPPORTED - some redirector/FUSE mounts), so the no-follow open's
-					// symlink-redirect security check cannot run and every source open fails
-					// closed. Marking the path unreadable already keeps reconcile from
-					// misreading the whole view as a mass deletion (uploads simply stall), but every
-					// file would otherwise emit the generic "unreadable file" Warn below - a per-file
-					// Warn-wall every scan. Collapse it to one clear once-per-view diagnostic; the
-					// capability gap is a static property of the mount, re-probed on daemon restart.
-					if !e.pathVerifyWarned[viewID] {
-						e.pathVerifyWarned[viewID] = true
-						e.log.Warn("engine: filesystem does not support path verification; view uploads disabled",
-							"view", viewID, "path", p, "err", oerr)
-					}
-					unreadable[relSlash] = true
-					return nil
-				}
-				// Any other open failure is local to this one entry - most notably EACCES on a
-				// file the process cannot read (one owned by another user, or sitting behind a
-				// component without the needed permission). Aborting the whole WalkDir here would
-				// fail the entire view scan, and because the same file fails identically every
-				// pass it would wedge ALL outbound sync (creates, modifies, deletes, moves) for
-				// the view indefinitely. Treat it like a transient unreadable source instead: log,
-				// mark the path present-but-unread (so reconcile does not mistake it for a
-				// deletion and push a spurious remove), and continue the walk. A genuinely
-				// view-wide failure (the walk root or a subdirectory unreadable) still surfaces
-				// through the err!=nil callback path above.
-				e.log.Warn("engine: scan skipping unreadable file", "path", p, "err", oerr)
-				unreadable[relSlash] = true
-				return nil
-			}
-			sum, herr := hashReaderMD4(f)
-			_ = f.Close()
-			if herr != nil {
-				// A read error partway through hashing (an IO error, or the file truncated/locked
-				// mid-read) is likewise local to this entry. Skip it as unreadable rather than
-				// failing the whole view scan, for the same wedge-avoidance reason as the open
-				// failure above.
-				e.log.Warn("engine: scan skipping file that failed to hash", "path", p, "err", herr)
-				unreadable[relSlash] = true
-				return nil
-			}
-			entries = append(entries, scanEntry{
-				relPath:  relSlash,
-				size:     fi.Size(),
-				mtime:    fi.ModTime().Unix(),
-				unixPerm: modeToDecimal(fi.Mode()),
-				md4:      sum,
-			})
+			// Reserve the entry's slot in walk order; applyHash fills it, or leaves it empty
+			// (dropped below) when the file is protected instead.
+			entries = append(entries, scanEntry{})
+			pool.submit(scanHashJob{slot: len(entries) - 1, abs: p, rel: relSlash, reason: reason}, applyHash)
 		default:
 			// A non-regular, non-directory node (socket, device, named pipe): not syncable
 			// content, skip it - protecting a TRACKED path like the symlink branch above, so
@@ -493,9 +520,29 @@ func (e *Engine) scanViewFrom(ctx context.Context, viewID uint64, under string, 
 		}
 		return nil
 	})
+	// Join the pool on every exit, a failed or cancelled walk included, so no worker or open
+	// descriptor outlives the scan.
+	pool.finish(applyHash)
 	if walkErr != nil {
 		return nil, nil, fmt.Errorf("engine: scan view %d: %w", viewID, walkErr)
 	}
+	// Checked unconditionally, not only when a job reported it: the walk may have dispatched its
+	// last file before the context ended, or a job may have failed its open while it did, so
+	// WalkDir returning nil does not prove the reads ran to completion. A scan cut short is no
+	// evidence and fails like a cancelled walk.
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, nil, fmt.Errorf("engine: scan view %d: %w", viewID, cerr)
+	}
+	// Drop the slots reserved for files that ended up protected rather than hashed; every
+	// surfaced entry has a path, so an empty one is exactly such a slot.
+	kept := entries[:0]
+	for _, en := range entries {
+		if en.relPath != "" {
+			kept = append(kept, en)
+		}
+	}
+	entries = kept
+	stats.done(e, viewID, scanned)
 	return entries, unreadable, nil
 }
 

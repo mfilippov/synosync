@@ -518,7 +518,8 @@ func (d *Daemon) lastKnownViewCounts(viewID uint64) (viewCounts, bool) {
 // no preserved copy and never appear in the durable conflicts list. Surfacing the
 // count keeps these silent divergences visible in `status`; it self-clears once the
 // engine advances the baseline back to StateSynced. Both walks stream, so a large
-// view is never materialised whole, and neither touches the network.
+// view is never materialised whole, and neither touches the network; the baseline walk
+// decodes only the records that can be in StateConflict (store.CountBaselinesInState).
 //
 // Both run under scanBudget (not the caller's handler budget) so a scan the daemon
 // entered always finishes and stamps the cache instead of being restarted and
@@ -548,21 +549,14 @@ func (d *Daemon) scanViewCounts(viewID uint64) (viewCounts, bool, error) {
 		return viewCounts{}, d.stickyScanFailure(scanCtx), fmt.Errorf("daemon: count conflicts for view %d: %w", viewID, err)
 	}
 
-	skipped, err := d.store.ScanBaselinesForView(viewID, func(pb store.PathBaseline) error {
-		if err := scanCtx.Err(); err != nil {
-			return err
-		}
-		if pb.State == store.StateConflict {
-			c.unresolved++
-		}
-		return nil
-	})
+	unresolved, skipped, err := d.store.CountBaselinesInState(viewID, store.StateConflict, scanCtx.Err)
+	c.unresolved = unresolved
 	if err != nil {
 		d.logScanOutcome("daemon: unresolved-count", []any{"view", viewID, "counted", c.unresolved}, scanCtx, err)
 		return viewCounts{}, d.stickyScanFailure(scanCtx), fmt.Errorf("daemon: count unresolved for view %d: %w", viewID, err)
 	}
 	if len(skipped) > 0 {
-		// A corrupt record is skipped rather than failing the whole count; its
+		// A corrupt candidate record is skipped rather than failing the whole count; its
 		// conflict state is unknowable, so the count may run low until the
 		// engine rewrites the record. The cache bounds this Warn to once per TTL.
 		d.log.Warn("daemon: skipping baseline records that no longer decode while counting unresolved conflicts",

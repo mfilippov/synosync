@@ -439,7 +439,9 @@ func TestCountUnresolvedScanStampedAtCompletion(t *testing.T) {
 
 // corruptBaselineRecord overwrites the files-bucket value for view_id\0path with
 // undecodable bytes via a raw bbolt handle at path (the store's own db is
-// unexported), simulating latent record corruption. The store must be closed.
+// unexported), simulating latent record corruption. The bytes still carry the conflict
+// state literal, so the unresolved count, which decodes only such candidates, reaches
+// and reports it. The store must be closed.
 func corruptBaselineRecord(t *testing.T, path string, viewID uint64, relPath string) {
 	t.Helper()
 	db, err := bolt.Open(path, 0o600, nil)
@@ -452,7 +454,7 @@ func corruptBaselineRecord(t *testing.T, path string, viewID uint64, relPath str
 	key = append(key, 0x00)
 	key = append(key, relPath...)
 	err = db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket([]byte("files")).Put(key, []byte("not json{"))
+		return tx.Bucket([]byte("files")).Put(key, []byte(`{"state":"conflict"`))
 	})
 	if err != nil {
 		t.Fatalf("corrupt baseline record: %v", err)

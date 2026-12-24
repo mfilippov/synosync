@@ -207,6 +207,8 @@ func (e *Engine) noteAbsentProbe(viewID int64, p string) int {
 // sake, so without that reset a re-created path could have a later absence corroborated by a
 // single conflated 28672 riding on the previous deletion's evidence.
 func (e *Engine) clearAbsentProbe(viewID int64, p string) {
+	// A cached sentinel for p predates this answer; it must not restart the run just ended.
+	e.absenceProbes.forget(viewID, p)
 	key := absenceStreakKey(viewID, p)
 	e.stuckMu.Lock()
 	defer e.stuckMu.Unlock()
@@ -278,4 +280,11 @@ func (e *Engine) beginDrainPass() {
 	e.stuckMu.Lock()
 	defer e.stuckMu.Unlock()
 	e.drainPass++
+}
+
+// currentDrainPass reads the drain pass under the lock that guards it.
+func (e *Engine) currentDrainPass() uint64 {
+	e.stuckMu.Lock()
+	defer e.stuckMu.Unlock()
+	return e.drainPass
 }

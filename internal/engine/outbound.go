@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/store"
@@ -79,6 +80,10 @@ var errNoOutbound = errors.New("engine: leased client does not support outbound 
 // re-detected either. applyOutbound recognises this sentinel and resolves the pending
 // baseline so the next scan reconciles the new on-disk reality.
 var errUploadSourceGone = errors.New("engine: upload source no longer exists")
+
+// errMkdirTargetGone marks an outbound OpMkdir of a directory the server never held whose local
+// directory is gone: applyOutbound drops it and its pending baseline (dropVanishedMkdir).
+var errMkdirTargetGone = errors.New("engine: mkdir target no longer exists locally")
 
 // applyOutbound performs a single queued DirOutbound operation against the server and,
 // on success, advances its baseline to StateSynced and Acks the queue record. It mirrors
@@ -137,8 +142,17 @@ func (e *Engine) applyOutbound(ctx context.Context, qo store.QueuedOp) error {
 	if err != nil {
 		return e.classifyOutboundFailure(ctx, qo, err)
 	}
-	if err := e.store.Ack(qo.Seq); err != nil {
+	ackStart := time.Now()
+	if op.Type == store.OpRemove {
+		err = e.store.SettleRemove(op.ViewID, op.Path, qo.Seq)
+	} else {
+		err = e.store.Ack(qo.Seq)
+	}
+	if err != nil {
 		return fmt.Errorf("engine: ack outbound %d: %w", qo.Seq, err)
+	}
+	if op.Type == store.OpUpload {
+		e.drainTiming.observeSince(stageUpAck, ackStart)
 	}
 	// The outbound clean-success path is its own, so it records its own progress. The
 	// earlier acks in this function are the degenerate ones - a read-only view, a
@@ -577,6 +591,9 @@ func (e *Engine) classifyOutboundFailure(ctx context.Context, qo store.QueuedOp,
 			return dlErr
 		}
 		return errDeadLettered
+	}
+	if errors.Is(err, errMkdirTargetGone) {
+		return e.dropVanishedMkdir(qo)
 	}
 	if errors.Is(err, errUploadSourceGone) {
 		// The file this upload was to push vanished before it applied. It can never be sent,

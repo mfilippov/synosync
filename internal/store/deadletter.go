@@ -106,6 +106,19 @@ type TrackedBaseline struct {
 // crash would leave the compensation queued with its gate unarmed, so the repair could clobber
 // whatever occupies the destination. Only inside the transaction is neither possible.
 func (s *Store) RecordDeadLetterAndAck(dl DeadLetter, ackSeq uint64, compensation *Op, track *TrackedBaseline) (uint64, error) {
+	return s.recordDrop(dl, ackSeq, compensation, track, false)
+}
+
+// RecordDeadLetterAndReplace is RecordDeadLetterAndAck for an op whose replacement does the SAME
+// work: it is stored under the dropped op's own seq, not at the tail. The ops queued behind the
+// dropped one were ordered after that work and still are; at the tail, a rename of the node would
+// run before the op that places it.
+func (s *Store) RecordDeadLetterAndReplace(dl DeadLetter, seq uint64, replacement Op) (uint64, error) {
+	return s.recordDrop(dl, seq, &replacement, nil, true)
+}
+
+// recordDrop is the one transaction behind both; inPlace stores the compensation under ackSeq.
+func (s *Store) recordDrop(dl DeadLetter, ackSeq uint64, compensation *Op, track *TrackedBaseline, inPlace bool) (uint64, error) {
 	enc, err := json.Marshal(dl)
 	if err != nil {
 		return 0, fmt.Errorf("store: encode dead-letter: %w", err)
@@ -133,16 +146,27 @@ func (s *Store) RecordDeadLetterAndAck(dl DeadLetter, ackSeq uint64, compensatio
 			return err
 		}
 		q := tx.Bucket(bucketQueue)
+		if raw := q.Get(encodeUint64(ackSeq)); raw != nil {
+			if err := touchInboundTx(tx, raw); err != nil {
+				return err
+			}
+		}
 		if err := q.Delete(encodeUint64(ackSeq)); err != nil {
 			return fmt.Errorf("store: ack dead-lettered %d: %w", ackSeq, err)
 		}
 		if compEnc != nil {
-			n, err := q.NextSequence()
-			if err != nil {
-				return fmt.Errorf("store: compensation next sequence: %w", err)
+			n := ackSeq
+			if !inPlace {
+				var err error
+				if n, err = q.NextSequence(); err != nil {
+					return fmt.Errorf("store: compensation next sequence: %w", err)
+				}
 			}
 			if err := q.Put(encodeUint64(n), compEnc); err != nil {
 				return fmt.Errorf("store: enqueue compensation %d: %w", n, err)
+			}
+			if err := touchInboundTx(tx, compEnc); err != nil {
+				return err
 			}
 		}
 		if trackEnc == nil {

@@ -81,7 +81,7 @@ func TestSelfEchoOfAMovedNodeDoesNotEvictItsRecord(t *testing.T) {
 		SyncID: 11, Action: "modify", FileID: "n1", Path: "old.txt",
 		Hash: "h1", MTime: 200, CommitterSessionID: "self",
 	}
-	b, ok, err := e.selfEchoCreateBaseline(7, ev)
+	b, ok, err := e.selfEchoCreateBaseline(e.store, 7, ev)
 	if err != nil {
 		t.Fatalf("selfEchoCreateBaseline: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestSelfEchoAtTheNodesOwnPathStillApplies(t *testing.T) {
 		SyncID: 4, Action: "create", FileID: "n2", Path: "fresh.txt",
 		Hash: "h2", Size: 3, MTime: 100, CommitterSessionID: "self",
 	}
-	b, ok, err := e.selfEchoCreateBaseline(7, ev)
+	b, ok, err := e.selfEchoCreateBaseline(e.store, 7, ev)
 	if err != nil {
 		t.Fatalf("selfEchoCreateBaseline: %v", err)
 	}

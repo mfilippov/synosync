@@ -164,6 +164,14 @@ type poolTransport struct {
 	// newClient builds a syncClient over a leased (or event) session. It is a field
 	// so tests can substitute a fake; production wraps actions.NewClientWithLogger.
 	newClient func(*transport.Session) syncClient
+	// turns times the turns of every client built here, for the debug log.
+	turns *actions.TurnTimer
+}
+
+// timed makes a freshly built client report its turns to the transport's timer.
+func (p *poolTransport) timed(c *actions.Client) syncClient {
+	c.SetTurnTimer(p.turns)
+	return c
 }
 
 // NewPoolTransport returns a Transport backed by pool, presenting session as the
@@ -179,7 +187,7 @@ func NewPoolTransportWithIdentity(pool *transport.Pool, session string, id actio
 	pt := newPoolTransport(pool, session, log)
 	pt.identity = id
 	pt.newClient = func(s *transport.Session) syncClient {
-		return actions.NewClientWithIdentity(s, session, id, pt.log)
+		return pt.timed(actions.NewClientWithIdentity(s, session, id, pt.log))
 	}
 	return pt
 }
@@ -195,9 +203,10 @@ func newPoolTransport(pool sessionPool, session string, log *slog.Logger) *poolT
 		pool:    pool,
 		session: session,
 		log:     log,
+		turns:   actions.NewTurnTimer(log),
 	}
 	pt.newClient = func(s *transport.Session) syncClient {
-		return actions.NewClientWithLogger(s, session, pt.log)
+		return pt.timed(actions.NewClientWithLogger(s, session, pt.log))
 	}
 	return pt
 }

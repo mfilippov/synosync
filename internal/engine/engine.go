@@ -144,9 +144,11 @@ var errParentGone = errors.New("engine: parent directory removed server-side")
 // use beyond the worker fan-out it manages internally.
 type Engine struct {
 	// progress accumulates what this run has applied, for reporting (progress.go).
-	progress  progress
-	store     *store.Store
-	transport Transport
+	progress progress
+	// drainTiming times the drain's stages for its periodic log line (draintiming.go).
+	drainTiming drainTiming
+	store       *store.Store
+	transport   Transport
 	// syncRoot is the absolute local directory the views are materialised under.
 	syncRoot string
 	// unselectedWarned latches the one Info per view explaining a
@@ -277,10 +279,29 @@ type Engine struct {
 	// stuckMu (the same lock as the other per-op executor bookkeeping, written from the drain
 	// goroutines) and in-memory only by design: a daemon restart re-earns the streak.
 	nodeAbsentConfirms map[string]absenceProbeStreak
+	// absenceRevisits holds the ops waiting for an absence re-check (absencerevisit.go), keyed by
+	// queue seq. Guarded by stuckMu.
+	absenceRevisits map[uint64]absenceRevisit
+	// lastAbsenceRevisit is when the last absence re-check pass ran; only the drain goroutine
+	// reads or writes it.
+	lastAbsenceRevisit time.Time
+	// vanishedSweep paces the vanished-create sweep (vanishedsweep.go).
+	vanishedSweep vanishedSweepState
+	// sweepSleep replaces the sweep's wait between two observations in tests; nil sleeps.
+	sweepSleep func(ctx context.Context, d time.Duration) error
+	// drainSlice is the current time slice of the queue drain and what an unfinished pass resumes
+	// from (drainslice.go); only the loop goroutine touches it.
+	drainSlice drainSliceState
+	// inboundPaths caches the queued inbound ops' paths for directory deletes
+	// (outbound_removedir.go inboundQueuePaths).
+	inboundPaths inboundPathsIndex
 
 	// drainPass counts drainQueue passes, so a streak entry can tell one pass's probe from
 	// the next and count at most one confirmation per pass. Guarded by stuckMu.
 	drainPass uint64
+	// absenceProbes caches a vanished fresh create's ancestor answers within one pass
+	// (absenceprobecache.go).
+	absenceProbes absenceProbeCache
 
 	// absenceStreaksPruned is the drain pass nodeAbsentConfirms was last swept in, so the
 	// over-cap eviction runs once per pass instead of once per probe (pruneAbsenceStreaksLocked).
@@ -492,6 +513,10 @@ type Engine struct {
 	// symlink fixture skips). New sets it to os.Lstat; lstatPath falls back to os.Lstat
 	// when it is nil, so an Engine built literally in a test needs no wiring.
 	lstat func(name string) (os.FileInfo, error)
+
+	// scanHashWorkersOverride, when positive, replaces the scan's hash pool size
+	// (scanHashWorkers); zero means the default. Tests only.
+	scanHashWorkersOverride int
 
 	// The filesystem seams the apply path writes through. Each exists so a test can
 	// inject a host rejection or a filesystem behaviour this client cannot provoke on the
@@ -1770,14 +1795,21 @@ func (e *Engine) failingDetails(lo, hi, limit int) ([]StuckOp, error) {
 	if len(facts) == 0 {
 		return nil, nil
 	}
-	var out []StuckOp
 	// Deliberately CROSS-view (so not scanQueuedInView): the stuck-op facts are keyed by
-	// sequence across the whole queue, and the report names the view on each entry.
-	err := e.store.ScanPending(func(qo store.QueuedOp) error {
-		f, ok := facts[qo.Seq]
-		if !ok {
-			return nil
-		}
+	// sequence across the whole queue, and the report names the view on each entry. Point
+	// lookups by seq, not a queue scan: `status` calls this, and decoding a multi-million-op
+	// backlog to find a handful of failing ops held every `status` for seconds.
+	seqs := make([]uint64, 0, len(facts))
+	for seq := range facts {
+		seqs = append(seqs, seq)
+	}
+	queued, err := e.store.QueuedOpsBySeq(seqs)
+	if err != nil {
+		return nil, fmt.Errorf("engine: list failing ops: %w", err)
+	}
+	out := make([]StuckOp, 0, len(queued))
+	for _, qo := range queued {
+		f := facts[qo.Seq]
 		s := StuckOp{
 			ViewID:    qo.ViewID,
 			Type:      string(qo.Type),
@@ -1797,10 +1829,6 @@ func (e *Engine) failingDetails(lo, hi, limit int) ([]StuckOp, error) {
 			s.Reason = serverErrStreakReason(f.code)
 		}
 		out = append(out, s)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("engine: list failing ops: %w", err)
 	}
 	// Worst first: the op that has failed most is the one to look at, and a stable tiebreak on
 	// path keeps the listing from reshuffling between calls.

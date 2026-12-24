@@ -40,7 +40,7 @@ import (
 // pool clamps NewPool's request into this range.
 const (
 	minWorkers = 2
-	maxWorkers = 4
+	maxWorkers = 8
 )
 
 // ErrPoolClosed is returned by Acquire (and Start) once the pool has been closed.

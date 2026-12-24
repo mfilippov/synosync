@@ -122,6 +122,22 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     `adoptViewRootDevice` gates a device change on content evidence, remembers its
     candidate rather than re-sweeping, and remembers an adopted `old→new` move so
     an EMPTY sibling view can corroborate the same renumbering.
+  - Content hashing runs on a bounded pool (`scanhash.go`, ≤ `maxScanHashWorkers` = 8);
+    the WALK stays sequential and owns every piece of scan state - results are applied
+    back on it. Each file's entry slot is reserved in walk order at dispatch:
+    `mergeScanRows` collapses equal fold keys last-wins after a stable sort, so
+    completion order must never pick the survivor. After joining the pool the scan
+    fails on `ctx.Err()` unconditionally - WalkDir returning nil does not prove the
+    reads finished. Cancellation is bounded by one read buffer per worker. Measured
+    cause: a cold small file costs ~4 ms of open latency on Windows, so one file at a
+    time took hours on 2M new files.
+  - The symlink guard (`noSymlinkEscapeListed`) costs one Lstat chain per DIRECTORY
+    run, nothing per file: the memo is reset whenever the walk changes directory, so
+    the run's first entry re-proves the chain AFTER that directory's ReadDir, which
+    lets the parent come from the memo too. A directory entry is still Lstat'ed
+    itself; a file is not (its type comes from the listing, its bytes from the
+    no-follow open). The former parent+entry Lstat per entry was ~4x the walk on a
+    2.5M-entry Windows tree (each Lstat is an open and a close there).
   - A staging-named file (`isStagingName`) is unsurfaced, and one an earlier run
     left behind is logged once and **never deleted** (`stalestaging.go`): the name
     shape is no proof of provenance. "Leftover" takes BOTH not held by this run AND
@@ -130,11 +146,15 @@ every 15 min, so an outage of hours shows whether the loop is alive.
 
 ## localreconcile.go
 
-  - The periodic full re-hash is SPREAD (`rehashSlice`, engine.go): each pass drops the
-    cheap-scan hints of one bucket of paths (FNV of the fold key, `FullRehashInterval`
-    buckets), so every file is re-read once per N passes and no pass re-reads the tree. A
-    whole-tree pass stopped every transfer for 2.7 minutes on a 115 GB NAS, right after
-    every start (the counter begins at 0).
+  - The periodic full re-hash is SPREAD (`rehashSlice`, engine.go): each pass marks the
+    cheap-scan hints of one bucket of paths `periodic` (FNV of the fold key,
+    `FullRehashInterval` buckets), so every file is re-read once per N passes and no
+    pass re-reads the tree. A whole-tree pass stopped every transfer for 2.7 minutes
+    on a 115 GB NAS, right after every start (the counter begins at 0).
+  - A scan running past `scanProgressEvery` (1 min) logs progress and a summary naming
+    why each file was READ (`scanstats.go`: untracked, size/mtime changed, periodic, full
+    re-hash) - a 47-minute, 156 GB pass was otherwise visible only in the process's I/O
+    counters.
   - `localreconcile.go` - outbound diff as a single sorted merge-join
     (O(scan + baselines) memory), move detection, fold-key collision protection,
     and the empty-scan debounce + mount-swap guard: `limits.EmptyScanThreshold`
@@ -284,6 +304,14 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     failed push says nothing about the on-disk tree) and, when a drain proved a
     doom it could not record, across passes via `carriedDooms`. Disk-full latches
     `Disk: full` and retries (`diskfull.go` + per-OS lists).
+  - `draintiming.go` - observation only: a drain logs "engine: drain timing" (queue
+    page read, predecessor wait, slot wait, apply, settle, batch; the store's write
+    lock wait, mutation and commit from `store.TakeWriteStats`) and "engine: upload
+    timing" (each `applyUploadOut` turn) once a minute and at its end. Stages nest and
+    overlap across workers, so compare sibling totals, not totals with the window.
+    What the server itself takes per action is a debug-level line, "actions: server turns"
+    (`actions.TurnTimer`): `in_flight` near `limits.workers` means the client waits for the
+    server, well below it that the client holds itself up.
 
 ## opbackoff.go
 
@@ -474,6 +502,62 @@ every 15 min, so an outage of hours shows whether the loop is alive.
     entries to hold a number would discard the oldest, which under a mass deletion is
     exactly the run that must survive. The `absenceMemo` seam is what the
     deliberately Engine-free provers take.
+  - `absencerevisit.go` - the absence RE-CHECK: a pass over a large queue lasts
+    hours, so an op's second probe landed past `absenceStreakMaxSpan` and a mass
+    delete's vanished uploads never converged. An outbound upload/remove that RAN
+    and failed with the proof still counting is re-run in its own drain pass between
+    windows, once due (`absenceRevisitAfter`); such passes are spaced
+    `absenceRevisitEvery`, or a settled ancestor verdict ages out (`absenceVerdictMaxAge`)
+    before a deep chain (d+1 re-checks) completes. Running it ahead of FIFO is safe:
+    it ran, so no predecessor was failing, and an overlapping successor has a
+    higher seq. Renames, downloads and inbound ops stay with the main passes. The drain
+    slice is checked between batches; the first always runs, or proofs could starve.
+  - `absenceprobecache.go` - a vanished FRESH create's walk reuses same-pass (5 s)
+    ANCESTOR listings and probes its siblings already asked, so a mass delete no longer
+    lists one directory per file. op.Path's own probes are always fresh (the sentinel
+    also reports a timeout); an answering probe (`clearAbsentProbe`) drops the path's
+    cached and in-flight answers; id-carrying ops bypass it (a stale listing could
+    misread "moved").
+  - `vanishedsweep.go` - drops queued uploads of never-uploaded files gone from disk in
+    bulk, a few thousand acks per transaction, and before the per-op path meets a window of
+    them (`sweepAhead`). ACCEPTED ASSUMPTION, scoped to this case: a listing that is
+    evidenced, under 10 000 children (measured whole) and has no nameless child is complete;
+    if ever wrong, a deferred remote create stays on the server and is only missing locally
+    until a cold start. Only `uploadIsCreate` ops of synced writable views with their own
+    pending baseline, no earlier overlapping op (FIFO), and a proven-gone source.
+    Fresh mkdirs of gone directories join it (their files wait behind them in FIFO); a file is
+    dropped only after every candidate mkdir above it, in seq order.
+    `vanishedproof.go` proves the server side from the TOP down: a directory its parent's
+    listing omits answers for its whole subtree with no turn of its own (bottom-up cost one
+    failing listing per absent directory, 86 000 for one tree). The topmost missing one is
+    therefore observed twice, by listing AND by path, a minute apart.
+    The drain slice is checked between requests: files spread over many directories the
+    server holds cost a listing each. What was not asked is unproved; the next sweep asks it
+    FIRST (`asked`), and a cut-short sweep repeats only on progress plus one retry
+    (`sweepResumes`) - re-reading the same directories every slice would stop the queue.
+    `applyMkdirOut` likewise drops a fresh mkdir whose local dir is gone once the parent
+    listing shows the path free - before, it CREATED the deleted dir on the server, which is
+    what sent every file beneath to per-op probes. An occupied path or an unproving listing
+    (>10 000 children) takes the ordinary mkdir path, never a wait.
+
+## drainslice.go
+
+  - `drainslice.go` - a pass over the queue runs in slices of 5 to 10 minutes (5x what the
+    last scan+pull took, never under 2x); between them the loop scans and pulls events, for
+    2 minutes at most over all views (`pullBudget`; each gap starts with the view after the
+    last one reached), WITHOUT the long poll.
+    Before, a backlog of hours hid every new local and remote change until it ended. A
+    resumed pass keeps its cursor, fixed end and dead marks; its blocked keys are re-read
+    from the queue (everything still queued below the cursor; so a REPLACED op's successor
+    keeps its seq, `RecordDeadLetterAndReplace` - at the tail, a dependent rename ran before
+    the mkdir that places its node). The FRESH lane runs ops
+    enqueued since the yield ahead of the backlog, except those an older op overlaps by path,
+    by the node's indexed path or by file id, or that follow a held one. Not coalesced on
+    purpose: a mass delete stays one verified `remove` per node, because one recursive
+    `remove` of a subtree would take a peer's file created after the check.
+    `reconcile` folds a run of consecutive self-echoes in ONE transaction (`applySelfEchoes`;
+    moves stay single). Per event, a 2000-event page took 11 s, nearly all commits: the pull
+    was two thirds of every gap, and reading the rest of the log blocked the loop for an hour.
 
 ## queuerepair.go
 
@@ -601,8 +685,8 @@ every 15 min, so an outage of hours shows whether the loop is alive.
 
 ## loop.go
 
-  - `loop.go` - `Run(ctx)`: cold starts → throttled `localScan` → drain →
-    long-poll → `syncView` backlog pagination → drain, plus watcher lifecycle and
+  - `loop.go` - `Run(ctx)`: cold starts → throttled `localScan` → drain
+    (sliced, `drainslice.go`) → long-poll → `syncView` backlog pagination → drain, plus watcher lifecycle and
     the wake seam. A wake cancels the in-flight long-poll only every OTHER time
     (`pollDeferWake`), so continuous local churn cannot starve inbound; the
     deferring poll still consumes the wake and asks for a `fairnessPollTimeout`

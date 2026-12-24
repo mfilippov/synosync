@@ -48,6 +48,27 @@ func (e *Engine) applyMkdirOut(ctx context.Context, op store.Op) error {
 	if !containable(op.Path) {
 		return fmt.Errorf("%w: outbound mkdir path %q in view %d", errRejectedPath, op.Path, op.ViewID)
 	}
+	if op.FileID == "" && e.localTargetGone(op.ViewID, op.Path) {
+		// The directory this mkdir was to create is gone from disk: the user deleted it before the
+		// push ran. Creating it on the server anyway made every never-uploaded file beneath it look
+		// like a child of a live server directory, to be probed one by one, and queued the
+		// directory itself for a later remove. No remote update rides on a directory create
+		// (reconcile defers only downloads to a queued push), so nothing is owed: drop it.
+		//
+		// What it must not hide is a directory a peer created at the same path: a cold start skips a
+		// path this op owns, so dropping it unseen could leave that node never brought down. Drop
+		// only once the server is shown to hold nothing there (vanishedsweep.go's listing proof);
+		// a lost connection keeps the op queued. A node already there, or a listing that proves
+		// nothing (a parent past the sweep's child bound, a path error the walk cannot place), takes
+		// the ordinary path below as before - never a wait the op could not leave.
+		switch err := e.serverHoldsNothingAt(ctx, op.ViewID, op.Path); {
+		case err == nil:
+			return errMkdirTargetGone
+		case !errors.Is(err, errServerOccupied) && !errors.Is(err, errIncompleteListing) &&
+			!errors.Is(err, actions.ErrPathError):
+			return err
+		}
+	}
 	parentID, err := e.resolveParentID(op.ViewID, op.Path)
 	if err != nil {
 		// Order B: a preceding inbound OpRemove of the whole parent directory
@@ -772,6 +793,12 @@ func (e *Engine) applyRemoveOut(ctx context.Context, op store.Op) error {
 			// pacing sentinel so the repeat is backed off rather than re-issued at full drain
 			// cadence for the whole corroboration window - the raw sentinel carries no streak code
 			// of its own. errors.Is(actions.ErrPathError) still holds for every existing classifier.
+			if errors.Is(cerr, errAbsenceInconclusive) {
+				// The absence is still gathering its probes: say so, so the drain re-checks it
+				// inside the span (absencerevisit.go) instead of once per queue pass.
+				return fmt.Errorf("%w: remove of %d/%q was answered with the path-error sentinel and its absence awaits corroboration: %w: %w",
+					errRemoveAbsenceUnproved, op.ViewID, op.Path, rerr, cerr)
+			}
 			return fmt.Errorf("%w: remove of %d/%q was answered with the path-error sentinel and the node's fate is not yet proved: %w",
 				errRemoveAbsenceUnproved, op.ViewID, op.Path, rerr)
 		}
@@ -839,10 +866,7 @@ func (e *Engine) applyRemoveOut(ctx context.Context, op store.Op) error {
 		e.log.Warn("engine: outbound remove target path is held by a different server node; dropping the stale delete",
 			"view", op.ViewID, "path", op.Path, "file_id", op.FileID)
 	}
-	if err := e.store.DeleteBaseline(op.ViewID, op.Path); err != nil {
-		return fmt.Errorf("engine: drop removed baseline %d/%q: %w", op.ViewID, op.Path, err)
-	}
-	return nil
+	return nil // applyOutbound drops the baseline together with the ack (SettleRemove)
 }
 
 // The divergence base and the recorded kind an outbound remove's preconditions read both come
@@ -1001,6 +1025,11 @@ func resolveServerNodeAbsence(ctx context.Context, pc outboundClient, memo absen
 			}
 			return true, false, nil
 		}
+		if errors.Is(err, actions.ErrPathError) {
+			// The parent path-errored and its own absence is not proved yet: that is an ancestor
+			// still gathering its corroborating probes, which the drain re-checks inside the span.
+			return false, false, fmt.Errorf("%w: %w", err, errAbsenceInconclusive)
+		}
 		return false, false, err
 	}
 	if !listed {
@@ -1116,8 +1145,8 @@ func absenceCorroboratedByNodeProbe(ctx context.Context, pc outboundClient, memo
 		}
 		if seen := memo.noteAbsentProbe(viewID, p); seen < absentNodeConfirmations {
 			return false, fmt.Errorf(
-				"engine: probe of %q answered with the path-error sentinel %d time(s), fewer than the %d agreeing probes an absence needs (28672 also reports a server-side timeout); absence inconclusive",
-				p, seen, absentNodeConfirmations)
+				"engine: probe of %q answered with the path-error sentinel %d time(s), fewer than the %d agreeing probes an absence needs (28672 also reports a server-side timeout); absence inconclusive: %w",
+				p, seen, absentNodeConfirmations, errAbsenceInconclusive)
 		}
 		// The sentinel repeated across drain passes: a timeout does not, a deleted node does.
 		// The streak is deliberately NOT cleared here. The ancestor walk corroborates several

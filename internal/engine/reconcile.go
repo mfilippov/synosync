@@ -95,6 +95,8 @@ func (e *Engine) reconcile(viewID uint64, events []actions.Event, cursor int64) 
 	// same node merely refreshes the entry and a move rescue removes it along with the deferral it
 	// belongs to.
 	provenDeferrals := make(map[string]actions.Event)
+	// echoes is the current run of consecutive self-echo events (see applySelfEchoes).
+	var echoes []actions.Event
 	for i, ev := range sorted {
 		if ev.SyncID > newCursor {
 			newCursor = ev.SyncID
@@ -124,9 +126,20 @@ func (e *Engine) reconcile(viewID uint64, events []actions.Event, cursor int64) 
 			continue
 		}
 		if e.isSelfEcho(ev) {
-			if err := e.applySelfEcho(viewID, ev); err != nil {
+			if !e.batchedSelfEcho(ev) {
+				if err := e.applySelfEcho(e.store, viewID, ev); err != nil {
+					return nil, cursor, err
+				}
+				continue
+			}
+			echoes = append(echoes, ev)
+			if i+1 < len(sorted) && e.batchedSelfEcho(sorted[i+1]) {
+				continue // the run goes on; it is applied before any other event
+			}
+			if err := e.applySelfEchoes(viewID, echoes); err != nil {
 				return nil, cursor, err
 			}
+			echoes = echoes[:0]
 			continue
 		}
 		// Backfill the moved id of an id-less move from the source baseline. A server
@@ -2136,6 +2149,31 @@ func (e *Engine) flipPending(w store.Writer, viewID uint64, path, fileID string)
 	return w.PutBaseline(viewID, path, b)
 }
 
+// batchedSelfEcho reports whether applySelfEchoes may take ev into a run. A move is applied on its
+// own: it re-homes a whole subtree through scans that read the store directly.
+func (e *Engine) batchedSelfEcho(ev actions.Event) bool {
+	if !e.isSelfEcho(ev) || ev.Action == "move" || !eventContainable(ev) {
+		return false
+	}
+	_, aliased := eventAliasesIDRoot(ev)
+	return !aliased
+}
+
+// applySelfEchoes applies a run of consecutive self-echo events, in order, in ONE transaction. The
+// log of a large upload or delete is little else, and at a commit per event a 2000-event page took
+// 11 s, nearly all of it fsyncs. A crash loses the whole run, which the page's replay redoes: the
+// cursor moves only after the page.
+func (e *Engine) applySelfEchoes(viewID uint64, evs []actions.Event) error {
+	return e.batchStore(func(b *store.Batch) error {
+		for _, ev := range evs {
+			if err := e.applySelfEcho(b, viewID, ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // applySelfEcho advances the baseline for an event this client itself committed,
 // without enqueuing any disk work - the change is already on disk. A delete drops
 // the baseline; a create/modify overlays the baseline at the event's path (advancing
@@ -2149,21 +2187,21 @@ func (e *Engine) flipPending(w store.Writer, viewID uint64, path, fileID string)
 // no local file would otherwise write a phantom StateSynced record (empty facts) that the
 // next local scan diffs as vanished, pushing a spurious outbound OpRemove of a live server
 // node.
-func (e *Engine) applySelfEcho(viewID uint64, ev actions.Event) error {
+func (e *Engine) applySelfEcho(w store.Writer, viewID uint64, ev actions.Event) error {
 	switch ev.Action {
 	case "delete":
-		return e.applySelfEchoDelete(viewID, ev)
+		return e.applySelfEchoDelete(w, viewID, ev)
 	case "move":
 		return e.applySelfEchoMove(viewID, ev)
 	case "create", "modify":
-		b, ok, err := e.selfEchoCreateBaseline(viewID, ev)
+		b, ok, err := e.selfEchoCreateBaseline(w, viewID, ev)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			return nil
 		}
-		if err := e.store.PutBaseline(viewID, ev.Path, b); err != nil {
+		if err := w.PutBaseline(viewID, ev.Path, b); err != nil {
 			return fmt.Errorf("engine: self-echo baseline %d/%q: %w", viewID, ev.Path, err)
 		}
 		return nil
@@ -2183,9 +2221,9 @@ func (e *Engine) applySelfEcho(viewID uint64, ev actions.Event) error {
 // (the next scan re-detects the file) but would churn a spurious full re-upload of an
 // already-synced node. With either id empty there is no identity to compare, so the path
 // snapshot keeps the unconditional drop.
-func (e *Engine) applySelfEchoDelete(viewID uint64, ev actions.Event) error {
+func (e *Engine) applySelfEchoDelete(w store.Writer, viewID uint64, ev actions.Event) error {
 	if ev.FileID != "" {
-		b, err := e.store.GetBaseline(viewID, ev.Path)
+		b, err := w.GetBaseline(viewID, ev.Path)
 		switch {
 		case isNotFound(err):
 			// Nothing tracked at the path; the delete already converged.
@@ -2201,7 +2239,7 @@ func (e *Engine) applySelfEchoDelete(viewID uint64, ev actions.Event) error {
 			return nil
 		}
 	}
-	if err := e.store.DeleteBaseline(viewID, ev.Path); err != nil {
+	if err := w.DeleteBaseline(viewID, ev.Path); err != nil {
 		return fmt.Errorf("engine: self-echo delete baseline %d/%q: %w", viewID, ev.Path, err)
 	}
 	return nil
@@ -2238,11 +2276,11 @@ func (e *Engine) applySelfEchoDelete(viewID uint64, ev actions.Event) error {
 // record on the dead node, the id gate passes, and removeBaseFor's base matches the disk, so no
 // _Conflict copy is made. This is a DECLARED RESIDUAL (DESIGN §13): both directions lose at
 // ServerSyncID 0, so closing it needs an outbound apply that records the pushed node's position.
-func (e *Engine) selfEchoCreateBaseline(viewID uint64, ev actions.Event) (store.Baseline, bool, error) {
-	b, err := e.store.GetBaseline(viewID, ev.Path)
+func (e *Engine) selfEchoCreateBaseline(w store.Writer, viewID uint64, ev actions.Event) (store.Baseline, bool, error) {
+	b, err := w.GetBaseline(viewID, ev.Path)
 	switch {
 	case isNotFound(err):
-		if e.selfEchoNodeLivesElsewhere(viewID, ev) {
+		if e.selfEchoNodeLivesElsewhere(w, viewID, ev) {
 			return store.Baseline{}, false, nil
 		}
 		return baselineFromEvent(ev, store.StateSynced), true, nil
@@ -2250,7 +2288,7 @@ func (e *Engine) selfEchoCreateBaseline(viewID uint64, ev actions.Event) (store.
 		// Undecodable prior: rebuild from the bare event (the last resort, as when nothing
 		// is tracked) so the synced Put below overwrites and heals the key.
 		e.warnCorruptBaseline("self-echo-create", viewID, ev.Path, err)
-		if e.selfEchoNodeLivesElsewhere(viewID, ev) {
+		if e.selfEchoNodeLivesElsewhere(w, viewID, ev) {
 			return store.Baseline{}, false, nil
 		}
 		return baselineFromEvent(ev, store.StateSynced), true, nil
@@ -2289,11 +2327,11 @@ func (e *Engine) selfEchoCreateBaseline(viewID uint64, ev actions.Event) (store.
 // path's identity cannot be established: the record at q stays intact, and the node's server
 // facts are re-established by its own later event or by the next scan. markUpsertPending already
 // resolves id-first for the same reason; this closes the same gap on the echo side.
-func (e *Engine) selfEchoNodeLivesElsewhere(viewID uint64, ev actions.Event) bool {
+func (e *Engine) selfEchoNodeLivesElsewhere(w store.Writer, viewID uint64, ev actions.Event) bool {
 	if ev.FileID == "" {
 		return false
 	}
-	cur, err := e.store.PathByID(viewID, ev.FileID)
+	cur, err := w.PathByID(viewID, ev.FileID)
 	if err != nil || cur == ev.Path {
 		return false
 	}

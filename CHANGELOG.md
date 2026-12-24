@@ -6,6 +6,46 @@ Notable changes to synosync. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- After a large local delete, the uploads and removes of the vanished files now
+  settle: their absence on the server is re-checked within minutes instead of once
+  per (hours-long) queue pass, which could never confirm it. Removing a deleted
+  directory no longer re-reads the whole queue each time.
+- Queued uploads of files that were never uploaded and are now deleted locally are
+  dropped in bulk: one listing per folder confirms nothing waits on the server, instead
+  of four requests per file - a deleted subtree of a million files takes minutes.
+- A folder deleted locally before its upload is no longer created on the server; its
+  queued files are dropped with it in bulk.
+- A long queue no longer hides new changes until it ends: every few minutes the client
+  looks for local and remote changes and applies those independent of the queue first.
+- Dropping a deleted never-uploaded folder asks the server about the topmost missing
+  folder, not about every folder in it.
+- The log reports how many vanished uploads were dropped per minute instead of one
+  warning per file; sibling files share answers about their parent folders.
+- A large upload no longer fails on every attempt with "no reply after the keep-alive
+  limit": keep-alives the server sends while it is still receiving the file no longer
+  count toward the limit, and after the file is sent the client waits for the server
+  to process it (up to 30 minutes, by file size).
+- The local scan no longer stats every file twice for its symlink check, only each
+  directory: on a large Windows tree the walk is several times faster.
+- The local scan reads files that need hashing in parallel (up to 8 at a time), so a
+  first pass over many new files is several times faster.
+- A local scan running longer than a minute logs its progress and why it re-reads
+  files (untracked, changed size or mtime, or the periodic re-hash).
+- `status` answers fast with a large backlog: it looks up only the failing operations
+  instead of decoding the whole queue, and its unresolved-conflict count decodes only
+  records that can be in conflict.
+- A queue drain logs where its time goes once a minute: scheduling waits, each upload
+  turn (probe, read, send, commit, ack) and the database's write costs.
+- A mass delete no longer waits for two database commits per file: removes finishing
+  together share one.
+- Reading the event log after a mass upload or delete no longer commits to the database once
+  per event, which took 11 s per 2000 events; the queue also pauses for a smaller share of
+  the time while it drains.
+- With `log_level` set to debug, the log reports once a minute how long the server takes
+  per request type.
+
 ## [0.1.2] - 2026-12-17
 
 ### Fixed

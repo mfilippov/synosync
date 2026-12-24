@@ -185,6 +185,10 @@ func (e *Engine) cycle(ctx context.Context) error {
 		}
 		e.log.Warn("engine: queue drain failed; polling continues and the op will be retried", "err", err)
 	}
+	if e.drainOwed() {
+		// The drain yielded with work left: look for remote changes without holding, and resume it.
+		return e.pullChanges(ctx)
+	}
 	return e.pollOnce(ctx)
 }
 
@@ -336,24 +340,23 @@ func isReadOnlyView(privilege string) bool {
 	return privilege != "" && !strings.Contains(strings.ToLower(privilege), "w")
 }
 
-// pollOnce runs one long-poll cycle: it subscribes to every known view, and for each
-// view the server reports as changed pulls and applies its events. An empty change
-// set (a clean long-poll timeout) is a no-op. When no views are known yet it tries to
-// re-discover them and backs off for noViewRetryDelay, so the loop does not spin on an
-// empty view list (a fresh account, or an initial refresh that failed).
-func (e *Engine) pollOnce(ctx context.Context) error {
+// pollSubscriptions returns the views to look for remote changes in, each with its cursor, after
+// the view-list upkeep every poll owes: re-discovering an empty list, recovering a missing root
+// id, the periodic re-enumeration and the quarantine ageing. It is empty when there is nothing to
+// poll yet.
+func (e *Engine) pollSubscriptions(ctx context.Context) ([]actions.Subscription, error) {
 	views, err := e.store.ListViews()
 	if err != nil {
-		return fmt.Errorf("engine: list views: %w", err)
+		return nil, fmt.Errorf("engine: list views: %w", err)
 	}
 	if len(views) == 0 {
 		if err := e.refreshViews(ctx); err != nil {
 			if isTerminal(err) {
-				return err
+				return nil, err
 			}
 			e.log.Warn("engine: view refresh while idle failed", "err", err)
 		}
-		return sleepCtx(ctx, noViewRetryDelay)
+		return nil, nil
 	}
 	// Recover a view whose root node id is still unknown: query_user_info omitted it and a
 	// prior QueryNode fallback came back empty, so its NodeID was persisted empty. refreshViews
@@ -368,7 +371,7 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 		} else {
 			if err := e.refreshViews(ctx); err != nil {
 				if isTerminal(err) {
-					return err
+					return nil, err
 				}
 				e.log.Warn("engine: view refresh to recover a missing root id failed", "err", err)
 			}
@@ -404,7 +407,7 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 	if e.shouldRefreshViews() {
 		if err := e.refreshViews(ctx); err != nil {
 			if isTerminal(err) {
-				return err
+				return nil, err
 			}
 			e.log.Warn("engine: periodic view refresh failed; continuing with stored views", "err", err)
 		}
@@ -441,6 +444,19 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 			NodeID: v.RootNodeID,
 			SyncID: v.LastSeenSyncID,
 		})
+	}
+	return subscribe, nil
+}
+
+// pollOnce runs one long-poll cycle: it subscribes to every known view, and for each
+// view the server reports as changed pulls and applies its events. An empty change
+// set (a clean long-poll timeout) is a no-op. When no views are known yet it tries to
+// re-discover them and backs off for noViewRetryDelay, so the loop does not spin on an
+// empty view list (a fresh account, or an initial refresh that failed).
+func (e *Engine) pollOnce(ctx context.Context) error {
+	subscribe, err := e.pollSubscriptions(ctx)
+	if err != nil {
+		return err
 	}
 	if len(subscribe) == 0 {
 		// Every known view is still in cold start (or none completed it yet): there is nothing
@@ -748,6 +764,33 @@ func (e *Engine) pollOnce(ctx context.Context) error {
 // numWorkers=2 can deadlock - so the single trailing drain below applies everything the
 // pagination loop enqueued, with the same tolerate-and-continue handling as before.
 func (e *Engine) syncView(ctx context.Context, viewID uint64) error {
+	if err := e.pullView(ctx, viewID, time.Time{}); err != nil {
+		return err
+	}
+	if e.drainOwed() {
+		// An earlier view's drain in this poll yielded: the next cycle resumes it, new ops first.
+		return nil
+	}
+	if err := e.drainQueue(ctx); err != nil {
+		if isTerminal(err) {
+			return err
+		}
+		// A trailing-drain failure must NOT abort the poll before the remaining changed
+		// views are pulled - the same reasoning as cycle()'s leading drain (which already
+		// tolerates this): an op for THIS view that fails every cycle would otherwise
+		// starve every later changed view, including the one whose delete event would
+		// supersede the stuck op and let the queue converge. Log and continue; the failed
+		// op stays queued for the next leading drain, and pollOnce moves on to the next
+		// view.
+		e.log.Warn("engine: view apply drain failed; continuing to remaining views", "view", viewID, "err", err)
+	}
+	return nil
+}
+
+// pullView pulls a view's pending events into the durable queue, page by page, under one worker
+// lease; syncView documents the pagination. A non-zero until stops it at the first page boundary
+// past that time: the cursor is committed per page, so the next pull goes on from there.
+func (e *Engine) pullView(ctx context.Context, viewID uint64, until time.Time) error {
 	cursor, err := e.cursor(viewID)
 	if err != nil {
 		return err
@@ -825,6 +868,11 @@ func (e *Engine) syncView(ctx context.Context, viewID uint64) error {
 			}
 			cursor = prospective
 			pages++
+			if !until.IsZero() && !e.now().Before(until) {
+				e.log.Info("engine: the event backlog is longer than this pull; continuing after the next slice",
+					"view", viewID, "cursor", cursor, "pages", pages)
+				return nil
+			}
 			if pages >= e.syncViewMaxPages {
 				// The cursor was durably committed page-by-page above, so returning here bounds
 				// wall-clock per lease without losing progress: the next cycle's syncView
@@ -838,23 +886,7 @@ func (e *Engine) syncView(ctx context.Context, viewID uint64) error {
 			}
 		}
 	})
-	if err != nil {
-		return err
-	}
-	if err := e.drainQueue(ctx); err != nil {
-		if isTerminal(err) {
-			return err
-		}
-		// A trailing-drain failure must NOT abort the poll before the remaining changed
-		// views are pulled - the same reasoning as cycle()'s leading drain (which already
-		// tolerates this): an op for THIS view that fails every cycle would otherwise
-		// starve every later changed view, including the one whose delete event would
-		// supersede the stuck op and let the queue converge. Log and continue; the failed
-		// op stays queued for the next leading drain, and pollOnce moves on to the next
-		// view.
-		e.log.Warn("engine: view apply drain failed; continuing to remaining views", "view", viewID, "err", err)
-	}
-	return nil
+	return err
 }
 
 // replaceEventConn re-dials the dedicated event connection when the long-poll turn

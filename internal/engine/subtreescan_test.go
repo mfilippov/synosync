@@ -531,3 +531,87 @@ func TestSubtreeSweepsCommitInBatchedTransactions(t *testing.T) {
 		}
 	})
 }
+
+// countingLstat wraps os.Lstat, counting every call, and reports name in swapped (if set) as a
+// symlink on every call - a directory swapped for a link after its parent's ReadDir listed it
+// as a directory, which the DirEntry type the walk holds can no longer show.
+func countingLstat(calls *int, swapped string) func(string) (os.FileInfo, error) {
+	return func(name string) (os.FileInfo, error) {
+		*calls++
+		fi, err := os.Lstat(name)
+		if err == nil && name == swapped {
+			return symlinkInfo{FileInfo: fi}, nil
+		}
+		return fi, err
+	}
+}
+
+// TestScanViewLstatsPerDirectoryNotPerFile pins the cost the scan's symlink guard may have:
+// one Lstat chain per directory run, nothing per file. It used to Lstat every entry and its
+// parent - an open and a close each on Windows - which on a live 2.5-million-entry tree was
+// 10 million Lstats and quadrupled the walk. The files here sit two levels deep, so a
+// per-file Lstat of any kind would put the count past the number of files on its own.
+func TestScanViewLstatsPerDirectoryNotPerFile(t *testing.T) {
+	e, viewID, viewDir := newScanEngine(t)
+	const files = 40
+	for _, dir := range []string{"a", filepath.Join("a", "b")} {
+		if err := os.MkdirAll(filepath.Join(viewDir, dir), 0o755); err != nil {
+			t.Fatalf("mkdir %q: %v", dir, err)
+		}
+		for i := 0; i < files; i++ {
+			if err := os.WriteFile(filepath.Join(viewDir, dir, fmt.Sprintf("f%02d.txt", i)), []byte("x"), 0o644); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		}
+	}
+	calls := 0
+	e.lstat = countingLstat(&calls, "")
+
+	entries, _, err := e.scanView(context.Background(), viewID, nil)
+	if err != nil {
+		t.Fatalf("scanView: %v", err)
+	}
+	if len(entries) != 2*files+2 {
+		t.Fatalf("scanned %d entries, want %d", len(entries), 2*files+2)
+	}
+	// Runs: the view root's (Photos, a), a's (Photos, a, b, a/b's leaf), a/b's (Photos, a, b),
+	// and a's again after the descent returns. A dozen-odd, against 80 files.
+	if calls > 20 {
+		t.Errorf("scan made %d Lstat calls for %d files in 2 directories, want ~one chain per "+
+			"directory run: the symlink guard is Lstat'ing per file again", calls, 2*files)
+	}
+}
+
+// TestScanViewRefusesDirectorySwappedAfterListing is the half of the guard the per-file saving
+// must not give up: a DIRECTORY entry is still Lstat'ed itself. Listed as a directory by its
+// parent's ReadDir and swapped for a link before its callback, it must be refused - not
+// surfaced as a local directory, and nothing beneath it scanned.
+func TestScanViewRefusesDirectorySwappedAfterListing(t *testing.T) {
+	e, viewID, viewDir := newScanEngine(t)
+	if err := os.MkdirAll(filepath.Join(viewDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	for _, p := range []string{"top.txt", filepath.Join("sub", "leaf.txt")} {
+		if err := os.WriteFile(filepath.Join(viewDir, p), []byte("x"), 0o644); err != nil {
+			t.Fatalf("write %q: %v", p, err)
+		}
+	}
+	calls := 0
+	e.lstat = countingLstat(&calls, filepath.Join(viewDir, "sub"))
+
+	entries, unreadable, err := e.scanView(context.Background(), viewID, nil)
+	if err != nil {
+		t.Fatalf("scanView: %v", err)
+	}
+	for _, rel := range []string{"sub", "sub/leaf.txt"} {
+		if _, ok := findEntry(entries, rel); ok {
+			t.Errorf("scan surfaced %q from a directory swapped for a link", rel)
+		}
+	}
+	if !unreadable["sub"] {
+		t.Error("the swapped directory was not protected")
+	}
+	if _, ok := findEntry(entries, "top.txt"); !ok {
+		t.Error("the untouched sibling stopped scanning")
+	}
+}
