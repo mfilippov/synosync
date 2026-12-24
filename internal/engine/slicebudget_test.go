@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -220,4 +223,170 @@ func TestCutShortSweepKeepsItsError(t *testing.T) {
 	if err := e.maybeSweepVanished(context.Background()); !errors.Is(err, actions.ErrConnBroken) {
 		t.Fatalf("maybeSweepVanished = %v, want the broken connection", err)
 	}
+}
+
+// TestReplacedOpKeepsItsPlace pins the order behind a download the server turned out to hold as a
+// directory: the mkdir that replaces it runs before the queued rename of the same node, in the
+// next pass and in a pass resumed right after the conversion.
+func TestReplacedOpKeepsItsPlace(t *testing.T) {
+	for _, sliced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sliced=%t", sliced), func(t *testing.T) {
+			pc := &pushClient{
+				downloadErr: actions.ErrPathError,
+				queryNode:   map[string]actions.Node{"photos": {Name: "photos", FileID: "fdir", IsDir: true}},
+			}
+			e, st, advance, _ := slowEngine(t, pc)
+			e.limits.DrainBatch = 1
+			if sliced {
+				inner := e.transport.(*concTransport).client.(*slowClient)
+				turn := inner.turn
+				inner.turn = func() { turn(); advance(drainSliceMin) }
+			}
+			for _, op := range []store.Op{
+				{Type: store.OpDownload, Direction: store.DirInbound, ViewID: 7, Path: "photos", FileID: "fdir"},
+				{Type: store.OpRename, Direction: store.DirInbound, ViewID: 7, Path: "photos", NewPath: "pics", FileID: "fdir", IsDir: true},
+			} {
+				if _, err := st.Enqueue(op); err != nil {
+					t.Fatalf("Enqueue: %v", err)
+				}
+			}
+			_ = e.drainQueue(context.Background())
+			if e.drainOwed() != sliced {
+				t.Fatalf("owed = %t after the conversion, want %t", e.drainOwed(), sliced)
+			}
+			for i := 0; i < 5 && queued(t, st) > 0; i++ {
+				_ = e.drainQueue(context.Background())
+			}
+			if left := queued(t, st); left != 0 {
+				t.Fatalf("%d ops left", left)
+			}
+			if p, err := st.PathByID(7, "fdir"); err != nil || p != "pics" {
+				t.Errorf("the node is tracked at %q (%v), want pics", p, err)
+			}
+			abs, err := e.abs(7, "pics")
+			if err != nil {
+				t.Fatalf("abs: %v", err)
+			}
+			if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
+				t.Errorf("pics is not a directory on disk: %v", err)
+			}
+		})
+	}
+}
+
+// pullClient answers every pull with one event after a minute and records which view was asked.
+type pullClient struct {
+	*pushClient
+	tick  func()
+	views []int64
+}
+
+func (c *pullClient) PullEvent(_ context.Context, view, _, since int64) ([]actions.Event, int64, error) {
+	c.tick()
+	c.views = append(c.views, view)
+	return []actions.Event{{SyncID: since + 1, Action: "unknown", Path: "e"}}, since + 1, nil
+}
+
+// TestPullChangesSharesTheBudget pins the bound over several busy views: none is started once the
+// budget is spent, and the next gap goes on with the one that was not reached.
+func TestPullChangesSharesTheBudget(t *testing.T) {
+	pc := &pushClient{}
+	e, st, advance, _ := slowEngine(t, pc)
+	c := &pullClient{pushClient: pc, tick: func() { advance(time.Minute) }}
+	e.transport = &concTransport{client: c}
+	v, err := st.GetView(7)
+	if err != nil {
+		t.Fatalf("GetView: %v", err)
+	}
+	v.InitialSyncDone = true
+	for _, id := range []uint64{7, 8, 9} {
+		v.Name = fmt.Sprintf("v%d", id)
+		if err := st.PutView(id, v); err != nil {
+			t.Fatalf("PutView: %v", err)
+		}
+	}
+	for range 4 {
+		e.lastViewRefresh = e.now()
+		if err := e.pullChanges(context.Background()); err != nil {
+			t.Fatalf("pullChanges: %v", err)
+		}
+	}
+	if want := []int64{7, 7, 8, 8, 9, 9, 7, 7}; !slices.Equal(c.views, want) {
+		t.Errorf("views pulled = %v, want %v", c.views, want)
+	}
+}
+
+// TestByIDOverlapsFollowQueueOrder pins the relocated-download check: only a download AHEAD of a
+// candidate, and only one whose current path overlaps it, keeps the candidate queued.
+func TestByIDOverlapsFollowQueueOrder(t *testing.T) {
+	e, st, _, _ := slowEngine(t, &pushClient{})
+	for id, p := range map[string]string{"n1": "a/moved", "n2": "b"} {
+		if err := st.PutBaseline(7, p, store.Baseline{FileType: "dir", FileID: id, State: store.StateSynced}); err != nil {
+			t.Fatalf("PutBaseline: %v", err)
+		}
+	}
+	cand := func(seq uint64, p string) sweepCandidate {
+		return sweepCandidate{qo: store.QueuedOp{Seq: seq, Op: store.Op{ViewID: 7, Path: p}}}
+	}
+	down := func(seq uint64, id string) store.QueuedOp {
+		return store.QueuedOp{Seq: seq, Op: store.Op{ViewID: 7, Path: "old-" + id, FileID: id}}
+	}
+	dirs := map[uint64]string{7: "Photos"}
+	got, err := e.dropByIDOverlaps(context.Background(),
+		[]sweepCandidate{cand(1, "a/moved/x"), cand(3, "a/moved/y"), cand(4, "a/z"), cand(5, "b/x"), cand(7, "b/y")},
+		[]store.QueuedOp{down(2, "n1"), down(6, "n2"), down(8, "unknown")}, dirs)
+	if err != nil {
+		t.Fatalf("dropByIDOverlaps: %v", err)
+	}
+	var seqs []uint64
+	for _, c := range got {
+		seqs = append(seqs, c.qo.Seq)
+	}
+	if want := []uint64{1, 4, 5}; !slices.Equal(seqs, want) {
+		t.Errorf("kept %v, want %v", seqs, want)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := e.dropByIDOverlaps(ctx, []sweepCandidate{cand(3, "a")}, []store.QueuedOp{down(2, "n1")}, dirs); !errors.Is(err, context.Canceled) {
+		t.Errorf("a cancelled check returned %v", err)
+	}
+}
+
+// TestVanishedSourcesCostOneCheckPerDirectory pins the disk side of the sweep: files under one
+// missing folder share its check, and a present folder answers for its files by one listing.
+func TestVanishedSourcesCostOneCheckPerDirectory(t *testing.T) {
+	e, st, _, _ := slowEngine(t, &pushClient{})
+	here, err := e.abs(7, "here/kept.txt")
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(here), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(here, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	stats := 0
+	e.lstat = func(p string) (os.FileInfo, error) { stats++; return os.Lstat(p) }
+	var cands []sweepCandidate
+	add := func(p string) {
+		cands = append(cands, sweepCandidate{qo: store.QueuedOp{Op: store.Op{Type: store.OpUpload, ViewID: 7, Path: p}}})
+	}
+	for i := range 500 {
+		add(fmt.Sprintf("gone/deep/f%d", i))
+		add(fmt.Sprintf("here/f%d", i))
+	}
+	add("here/kept.txt")
+	add("../escape")
+	kept, err := e.keepVanishedSources(context.Background(), cands)
+	if err != nil {
+		t.Fatalf("keepVanishedSources: %v", err)
+	}
+	if len(kept) != 1000 {
+		t.Errorf("%d candidates kept, want the 1000 vanished ones", len(kept))
+	}
+	if stats > 10 {
+		t.Errorf("%d stats for three directories", stats)
+	}
+	_ = st
 }

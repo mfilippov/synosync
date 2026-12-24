@@ -369,10 +369,48 @@ func TestKeepAlivesPastThePostBodyGraceAreAFlood(t *testing.T) {
 	}
 }
 
-// TestKeepAlivesDuringAStalledBodyGetNoGrace pins that the post-body grace is for a server
+// TestKeepAlivesOverASlowBodyChunkAreNotAFlood pins that keep-alives alone do not prove a body
+// stalled: a server that takes longer over one stretch of it than the bare count lasts, and then
+// reads on, still gets the whole upload.
+func TestKeepAlivesOverASlowBodyChunkAreNotAFlood(t *testing.T) {
+	chunk := slowBody()
+	conn := serveMock(t, func(t *testing.T, server net.Conn) {
+		if _, err := sproto.ReadHeader(server); err != nil {
+			return
+		}
+		if _, err := sproto.NewDecoder(server).Decode(); err != nil {
+			return
+		}
+		head := make([]byte, 64<<10)
+		if _, err := io.ReadFull(server, head); err != nil {
+			return
+		}
+		enc := sproto.NewEncoder(server)
+		for range 3 * maxSkippedKeepAlives {
+			if enc.Encode(sproto.NewMap().Set("type", sproto.String("keep_alive"))) != nil {
+				return
+			}
+		}
+		if _, err := sproto.NewDecoder(io.MultiReader(bytes.NewReader(head), server)).Decode(); err != nil {
+			return
+		}
+		_ = enc.Encode(sproto.NewMap().Set("errno", sproto.Int(CodeOK)).Set("file_id", sproto.String("slow")))
+	})
+	c := newClient(conn, "sess")
+	node, err := c.ResumeUpload(testContext(t), "tok",
+		ResumeUploadSpec{ParentID: "p", Name: "slow.bin", RootNodeID: 1, Size: int64(len(chunk)), Hash: "h"},
+		bytes.NewReader(chunk))
+	if err != nil || node.FileID != "slow" {
+		t.Fatalf("ResumeUpload = %+v, %v; want the upload to outlast a slow stretch", node, err)
+	}
+}
+
+// TestKeepAlivesDuringAStalledBodyAreBounded pins that the post-body grace is for a server
 // processing a COMPLETE body: one that stops reading the body midway while sending keep-alives is
-// a stalled peer, and the bare count bounds it however large the body is.
-func TestKeepAlivesDuringAStalledBodyGetNoGrace(t *testing.T) {
+// a stalled peer, given up after the idle budget however large the body is.
+func TestKeepAlivesDuringAStalledBodyAreBounded(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	shortActionIdle(t, idle)
 	chunk := slowBody()
 	setPostBodyMinRate(t, 1) // a grace of days, were it granted
 	conn := serveMock(t, func(t *testing.T, server net.Conn) {
@@ -402,7 +440,7 @@ func TestKeepAlivesDuringAStalledBodyGetNoGrace(t *testing.T) {
 	if !errors.Is(err, errKeepAliveFlood) {
 		t.Fatalf("ResumeUpload err = %v, want errKeepAliveFlood for a body stalled midway", err)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Errorf("a stalled body was waited on for %s, want the bare count's bound", elapsed)
+	if elapsed := time.Since(start); elapsed < idle || elapsed > 5*time.Second {
+		t.Errorf("a stalled body was waited on for %s, want just past the idle budget (%s)", elapsed, idle)
 	}
 }

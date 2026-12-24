@@ -329,6 +329,10 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 	// the bound still applies in full once the body is done (and to every single-frame turn,
 	// whose guard sees no writes at all). The loop stays bounded: the body is finite.
 	//
+	// An unfinished body is given up only once the count AND the idle budget are spent without
+	// progress (keepAliveGrace). The count alone is ~16 s, less than a live connection may take over
+	// one write chunk; and the idle watchdog cannot judge it, since every keep-alive re-arms it.
+	//
 	// Once the body is written whole the bound is the count AND postBodyGrace for its size, both
 	// spent: the DSM answers a multi-GiB upload only after processing the received file, and
 	// keeps sending keep-alives meanwhile - a live 6 GB upload ran past the bare count's ~16 s
@@ -341,7 +345,7 @@ func (c *Client) readCappedReplyGuarded(guard *idleGuard) (resp sproto.Value, ov
 		if w := guard.writes(); w != mark {
 			mark, streak, moved = w, 0, time.Now()
 		}
-		if streak >= maxSkippedKeepAlives && time.Since(moved) >= postBodyGrace(guard.completedBody()) {
+		if streak >= maxSkippedKeepAlives && time.Since(moved) >= guard.keepAliveGrace() {
 			break
 		}
 		streak++
@@ -393,8 +397,8 @@ var postBodyMinRate uint64 = 16 << 20
 
 // postBodyGrace is how long after the last body write a reply read keeps stepping over
 // keep-alives once the body was written WHOLE: its size at postBodyMinRate, so a 6 GB upload may
-// take ~6 minutes to be answered, capped at maxPostBodyGrace. A body that stopped midway gets no
-// grace (the caller passes 0): that peer stopped receiving, it is not processing. It is still a
+// take ~6 minutes to be answered, capped at maxPostBodyGrace. A body that stopped midway gets
+// the idle budget instead (keepAliveGrace): that peer is not processing. It is still a
 // bound - only keep-alives are stepped over meanwhile, and the idle watchdog ends a peer that
 // sends nothing at all.
 func postBodyGrace(bodyBytes uint64) time.Duration {

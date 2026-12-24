@@ -335,50 +335,45 @@ func (e *Engine) vanishedSweepCandidates(ctx context.Context, stats *sweepStats)
 	if err != nil && !errors.Is(err, errSweepCapped) {
 		return nil, false, err
 	}
-	return dropByIDOverlaps(e, cands, byIDDownloads, dirs), capped, nil
+	cands, err = e.dropByIDOverlaps(ctx, cands, byIDDownloads, dirs)
+	return cands, capped, err
 }
 
 // dropByIDOverlaps removes candidates an earlier inbound download overlaps through its byid
 // current path - the extra serialisation key opSerializeKeys adds, read after the scan so no
-// store read runs inside its transaction.
-func dropByIDOverlaps(e *Engine, cands []sweepCandidate, downloads []store.QueuedOp, dirs map[uint64]string) []sweepCandidate {
-	if len(downloads) == 0 || len(cands) == 0 {
-		return cands
+// store read runs inside its transaction. Both lists are in queue order, so one pass indexes each
+// download's path before the first candidate behind it.
+func (e *Engine) dropByIDOverlaps(ctx context.Context, cands []sweepCandidate, downloads []store.QueuedOp, dirs map[uint64]string) ([]sweepCandidate, error) {
+	if len(downloads) == 0 {
+		return cands, nil
 	}
-	type extra struct {
-		seq uint64
-		key string
-	}
-	var extras []extra
-	for _, d := range downloads {
-		cur, err := e.store.PathByID(d.ViewID, d.FileID)
-		switch {
-		case isNotFound(err):
-		case err != nil:
-			// Unknown current path: treat the download as overlapping everything after it.
-			extras = append(extras, extra{seq: d.Seq, key: string(filepath.Separator)})
-		case cur != d.Path:
-			extras = append(extras, extra{seq: d.Seq, key: cleanKey(dirs[d.ViewID], cur)})
-		}
-	}
-	if len(extras) == 0 {
-		return cands
-	}
+	var earlier blockedKeys
+	next := 0
 	kept := cands[:0]
-	for _, c := range cands {
-		k := cleanKey(dirs[c.qo.ViewID], c.qo.Path)
-		ok := true
-		for _, x := range extras {
-			if x.seq < c.qo.Seq && pathsOverlap(x.key, k) {
-				ok = false
-				break
+	for i, c := range cands {
+		if i%1024 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		for ; next < len(downloads) && downloads[next].Seq < c.qo.Seq; next++ {
+			if next%1024 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			d := downloads[next]
+			cur, err := e.store.PathByID(d.ViewID, d.FileID)
+			switch {
+			case isNotFound(err):
+			case err != nil:
+				// Unknown current path: treat the download as overlapping everything after it.
+				earlier.add([]string{string(filepath.Separator)})
+			case cur != d.Path:
+				earlier.add([]string{cleanKey(dirs[d.ViewID], cur)})
 			}
 		}
-		if ok {
+		if !earlier.conflicts([]string{cleanKey(dirs[c.qo.ViewID], c.qo.Path)}) {
 			kept = append(kept, c)
 		}
 	}
-	return kept
+	return kept, nil
 }
 
 // freshCreateShape reports whether op is an outbound upload of a file the server never held.
@@ -387,50 +382,122 @@ func freshCreateShape(op store.Op) bool {
 		op.NewPath == "" && containable(op.Path)
 }
 
-// keepVanishedSources returns the candidates whose source is gone from disk. A directory found
-// missing answers for everything beneath it, so a deleted subtree costs one stat per directory
-// rather than an open per file; a source whose directory still exists is checked the way the
-// upload itself would open it.
+// keepVanishedSources returns the candidates whose source is gone from disk: some directory above
+// it is missing, or its own directory does not list its name in any spelling. A name that is listed,
+// whatever kind it is now, and a path that cannot be checked stay with the per-op path.
 func (e *Engine) keepVanishedSources(ctx context.Context, cands []sweepCandidate) ([]sweepCandidate, error) {
-	gone := make(map[string]bool) // absolute directory -> missing
-	var dirGone func(dir string) bool
-	dirGone = func(dir string) bool {
-		if g, ok := gone[dir]; ok {
-			return g
-		}
-		rel, err := filepath.Rel(e.syncRoot, dir)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return false // the sync root, or outside it: never "gone"
-		}
-		g := false
-		if parent := filepath.Dir(dir); parent != dir && dirGone(parent) {
-			g = true
-		} else if _, serr := os.Lstat(e.onDiskAbs(dir)); os.IsNotExist(serr) {
-			g = true // an unreadable directory (any other error) is no proof
-		}
-		gone[dir] = g
-		return g
+	disk := sweepDisk{e: e, dirs: make(map[string]*sweepDir)}
+	type viewName struct {
+		name string
+		err  error
 	}
+	views := make(map[uint64]viewName)
 	kept := cands[:0]
 	for i, c := range cands {
-		if i%1024 == 0 && ctx.Err() != nil {
+		if i%64 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		abs, err := e.abs(c.qo.ViewID, c.qo.Path)
+		v, ok := views[c.qo.ViewID]
+		if !ok {
+			v.name, v.err = e.viewComponent(c.qo.ViewID)
+			views[c.qo.ViewID] = v
+		}
+		if v.err != nil {
+			continue
+		}
+		rel, err := relComponent(c.qo.ViewID, c.qo.Path)
 		if err != nil {
 			continue
 		}
+		abs := filepath.Join(e.syncRoot, v.name, rel)
 		if c.qo.Type == store.OpMkdir {
-			if dirGone(abs) {
+			if disk.dir(abs).state == dirMissing {
 				kept = append(kept, c)
 			}
 			continue
 		}
-		if dirGone(filepath.Dir(abs)) || e.uploadSourceGone(abs) {
+		if disk.lacks(filepath.Dir(abs), filepath.Base(abs)) {
 			kept = append(kept, c)
 		}
 	}
 	return kept, nil
+}
+
+// sweepDisk answers what one sweep asks the disk, once per directory: a deleted subtree costs one
+// stat per directory and a file none. It applies abs's no-follow rule on the way down - nothing is
+// looked up beneath a component that redirects or cannot be read.
+type sweepDisk struct {
+	e    *Engine
+	dirs map[string]*sweepDir // by absolute path
+}
+
+type dirState int
+
+const (
+	dirUnknown dirState = iota // redirects, or an error: proves nothing
+	dirPresent
+	dirMissing
+)
+
+type sweepDir struct {
+	state dirState
+	names map[string]struct{} // folded names it lists; nil until asked for
+}
+
+// dir returns what is known of the absolute path abs, which lies under the sync root.
+func (d *sweepDisk) dir(abs string) *sweepDir {
+	if s, ok := d.dirs[abs]; ok {
+		return s
+	}
+	s := &sweepDir{state: dirPresent}
+	if abs != filepath.Clean(d.e.syncRoot) { // the root itself is the operator's own, and never "gone"
+		if up := filepath.Dir(abs); up == abs {
+			s.state = dirUnknown
+		} else if s.state = d.dir(up).state; s.state == dirPresent {
+			s.state = d.probe(abs)
+		}
+	}
+	d.dirs[abs] = s
+	return s
+}
+
+func (d *sweepDisk) probe(abs string) dirState {
+	resolved := abs
+	fi, err := d.e.lstatPath(abs)
+	if os.IsNotExist(err) {
+		// It may be there in another Unicode spelling.
+		if resolved, err = d.e.onDiskAbsNoSymlink(abs); err != nil {
+			return dirUnknown
+		}
+		fi, err = d.e.lstatPath(resolved)
+	}
+	switch {
+	case os.IsNotExist(err):
+		return dirMissing
+	case err != nil || pathRedirects(resolved, fi.Mode()):
+		return dirUnknown
+	}
+	return dirPresent
+}
+
+// lacks reports whether nothing named leaf is in dir, or dir itself is missing.
+func (d *sweepDisk) lacks(dir, leaf string) bool {
+	s := d.dir(dir)
+	if s.state == dirPresent && s.names == nil {
+		entries, err := os.ReadDir(d.e.onDiskAbs(dir))
+		if err != nil {
+			s.state = dirUnknown
+		}
+		s.names = make(map[string]struct{}, len(entries))
+		for _, en := range entries {
+			s.names[normpath.Key(en.Name())] = struct{}{}
+		}
+	}
+	if s.state != dirPresent {
+		return s.state == dirMissing
+	}
+	_, there := s.names[normpath.Key(leaf)]
+	return !there
 }
 
 // completeListing lists dir and returns its children's folded names when the listing is one the

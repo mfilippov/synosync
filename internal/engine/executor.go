@@ -87,7 +87,9 @@ var errDeadLettered = errors.New("engine: op dead-lettered")
 // replacement op. The node is not absent here, it is merely still queued, so this takes the
 // STILL-QUEUED treatment instead: the op's stuck counter clears (it did leave the queue), its
 // keys block their overlapping successors for this pass so nothing applies past the replacement,
-// and the dependent rename simply re-runs once the replacement has drained.
+// and the dependent rename simply re-runs once the replacement has drained. The replacement keeps
+// the replaced op's seq, so that order holds in every later pass, and a resumed one finds it
+// queued below its cursor and blocks its keys again.
 var errOpReplaced = errors.New("engine: op replaced by a compensating op")
 
 // stuckThreshold is the number of consecutive failed applies after which a queued op is
@@ -1111,8 +1113,8 @@ func (e *Engine) drainBatch(ctx context.Context, ops []store.QueuedOp, blocked *
 				return
 			}
 			if errors.Is(err, errOpReplaced) {
-				// The op left the queue but its node did not: a compensating op enqueued in the
-				// same transaction places it at the same output key. So it takes the STILL-QUEUED
+				// The op left the queue but its node did not: a compensating op put in its place
+				// in the same transaction places it at the same output key. So it takes the STILL-QUEUED
 				// treatment - stuck counter cleared (this op is gone), keys blocked so its
 				// overlapping successors skip this pass rather than applying past a node that has
 				// not landed yet, and NO dead mark, since the doom would drop a dependent rename
@@ -1404,11 +1406,11 @@ func (e *Engine) applyOp(ctx context.Context, qo store.QueuedOp) error {
 				IsDir:        true,
 				ServerSyncID: op.ServerSyncID,
 			}
-			if ackErr := e.deadLetterCompensateAndAck(op, qo.Seq,
+			if ackErr := e.deadLetterAndReplace(op, qo.Seq,
 				"inbound download addressed a node the server holds as a directory"+
 					"; re-requested the node as an inbound mkdir"+
 					"; the directory's server subtree is NOT re-requested and stays missing from this replica until a cold start",
-				&comp, nil); ackErr != nil {
+				comp); ackErr != nil {
 				// A store-level record+ack failure can be ENOSPC on a full disk: latch it so
 				// `status` shows `Disk: full` instead of retrying silently, mirroring every
 				// other drop arm here. The returned error is unchanged.

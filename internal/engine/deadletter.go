@@ -67,6 +67,14 @@ func (e *Engine) deadLetterCompensateAndAck(op store.Op, seq uint64, reason stri
 	return nil
 }
 
+// deadLetterAndReplace records op's dead-letter and puts replacement in its place in the queue.
+func (e *Engine) deadLetterAndReplace(op store.Op, seq uint64, reason string, replacement store.Op) error {
+	if _, err := e.store.RecordDeadLetterAndReplace(deadLetterRecord(op, reason, e.now().Unix()), seq, replacement); err != nil {
+		return fmt.Errorf("engine: dead-letter and replace %d: %w", seq, err)
+	}
+	return nil
+}
+
 // recordDeadLetterAndAck is the single store write deadLetterAndAck performs, behind a seam so
 // a test can inject a store-level failure (e.g. ENOSPC on a full disk) into every dead-letter
 // drop site without a store interface - mirroring the cleanupRejected/dropDoomedRename seams.

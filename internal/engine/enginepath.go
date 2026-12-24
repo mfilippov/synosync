@@ -156,6 +156,23 @@ func (e *Engine) markSynced(viewID uint64, path string, mutate func(*store.Basel
 // filepath.IsLocal ignores symlinks and the engine never creates them - a symlink in
 // the tree could only redirect an apply outside the sync root.
 func (e *Engine) abs(viewID uint64, relPath string) (string, error) {
+	name, err := e.viewComponent(viewID)
+	if err != nil {
+		return "", err
+	}
+	rel, err := relComponent(viewID, relPath)
+	if err != nil {
+		return "", err
+	}
+	if err := e.noSymlinkEscape(name, rel); err != nil {
+		return "", err
+	}
+	return filepath.Join(e.syncRoot, name, rel), nil
+}
+
+// viewComponent is abs's lexical half for the view: its directory under the sync root, empty under
+// a flat layout.
+func (e *Engine) viewComponent(viewID uint64) (string, error) {
 	v, err := e.store.GetView(viewID)
 	if err != nil {
 		return "", fmt.Errorf("resolve view %d: %w", viewID, err)
@@ -194,6 +211,11 @@ func (e *Engine) abs(viewID uint64, relPath string) (string, error) {
 			return "", fmt.Errorf("%w: view %d name %q does not map to a subdirectory", errRejectedPath, viewID, name)
 		}
 	}
+	return name, nil
+}
+
+// relComponent is abs's lexical half for the path within the view.
+func relComponent(viewID uint64, relPath string) (string, error) {
 	rel := filepath.FromSlash(relPath)
 	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." || strings.IndexByte(rel, 0) >= 0 {
 		return "", fmt.Errorf("%w: path %q in view %d escapes the view root", errRejectedPath, relPath, viewID)
@@ -208,10 +230,7 @@ func (e *Engine) abs(viewID uint64, relPath string) (string, error) {
 		return "", fmt.Errorf("%w: path %q in view %d cannot be represented verbatim on this host",
 			errRejectedPath, relPath, viewID)
 	}
-	if err := e.noSymlinkEscape(name, rel); err != nil {
-		return "", err
-	}
-	return filepath.Join(e.syncRoot, name, rel), nil
+	return rel, nil
 }
 
 // noSymlinkEscape walks the on-disk components of syncRoot/name/rel and refuses the

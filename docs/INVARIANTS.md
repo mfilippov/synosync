@@ -317,8 +317,9 @@ agreement that no transfer established, it belongs in `markSynced` or nowhere.
 - **After a COMPLETE body the bound is the count AND `postBodyGrace`** (body size at
   16 MiB/s, capped at 30 min): the DSM processes a received multi-GiB file before
   replying, sending keep-alives every ~2 s, and 8 of them (16 s) failed every 6 GB
-  upload (2026-12-21). A body stalled midway gets no grace - that peer stopped
-  receiving. The flood error states the count, the elapsed time and the body size.
+  upload (2026-12-21). A body stalled MIDWAY gets the count and the idle budget
+  (`actionIdleTimeout`): progress shows per 4 KiB chunk, and a slow link can take more
+  than 16 s over one. The flood error states the count, the elapsed time and the body size.
 
 ## Move endpoints
 

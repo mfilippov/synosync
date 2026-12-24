@@ -136,7 +136,7 @@ func (c *Client) ResumeUpload(ctx context.Context, token string, spec ResumeUplo
 	// drained the content, so a read-only guard would turn the budget into a fixed
 	// deadline on the whole transfer and abort every slow-link upload.
 	nc := c.conn.NetConn()
-	guard := watchIdle(nc, actionIdleTimeout)
+	guard := watchIdleBody(nc, actionIdleTimeout)
 	bodyErr := make(chan error, 1)
 	// closedBy records which side tore the connection down first: 1 the body writer, 2 the
 	// reader. It decides which error is the CAUSE, since whichever side loses the race then

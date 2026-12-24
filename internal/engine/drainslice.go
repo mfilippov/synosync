@@ -25,6 +25,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/mfilippov/synosync/internal/actions"
 	"github.com/mfilippov/synosync/internal/store"
 )
 
@@ -55,6 +56,8 @@ type drainSliceState struct {
 	end  time.Time     // when the running slice is spent; zero = unbounded
 	gap  time.Duration // how long the scan and the pull between the last two slices took
 	owed *drainResume  // nil = the next drain starts a new pass and nothing is fresh
+	// pullFrom is the view the next gap's event pull starts with.
+	pullFrom int64
 }
 
 // drainResume is where an unfinished pass goes on.
@@ -364,14 +367,21 @@ func (e *Engine) freshRunnable(ctx context.Context, fresh []store.QueuedOp, r *d
 // pullChanges is the poll of a cycle whose drain yielded: it pulls each subscribed view's events
 // from its own cursor and queues them, without the long poll that would hold the loop, and
 // without a drain of its own - the resumed one runs them first. It reads for pullBudget at
-// most; the per-page cursor carries the rest to the next gap.
+// most, over all views; the per-page cursor carries the rest to the next gap, which starts with the
+// view after the last one reached, so a busy view cannot keep the others from being read.
 func (e *Engine) pullChanges(ctx context.Context) error {
 	subs, err := e.pollSubscriptions(ctx)
 	if err != nil {
 		return err
 	}
+	first := max(0, slices.IndexFunc(subs, func(s actions.Subscription) bool { return s.ViewID >= e.drainSlice.pullFrom }))
 	until := e.now().Add(pullBudget)
-	for _, s := range subs {
+	for i := range subs {
+		if i > 0 && !e.now().Before(until) {
+			break
+		}
+		s := subs[(first+i)%len(subs)]
+		e.drainSlice.pullFrom = subs[(first+i+1)%len(subs)].ViewID
 		if err := e.pullView(ctx, uint64(s.ViewID), until); err != nil { // #nosec G115 -- a view_id is a non-negative identifier
 			if isTerminal(err) {
 				return err

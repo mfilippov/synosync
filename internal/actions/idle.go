@@ -59,6 +59,9 @@ type idleGuard struct {
 	// grant postBodyGrace: a body that stopped moving midway is a stalled peer, not one
 	// processing what it received.
 	bodyDone atomic.Bool
+	// hasBody marks a turn whose request body is written while the reply is awaited. Set before the
+	// writer starts.
+	hasBody bool
 	// fired records that the watchdog expired the deadline, so the caller can
 	// report the resulting I/O timeout as a stall rather than a generic error.
 	fired  atomic.Bool
@@ -84,6 +87,25 @@ func watchIdle(conn net.Conn, idle time.Duration) *idleGuard {
 	}
 	go g.run()
 	return g
+}
+
+// watchIdleBody is watchIdle for a two-frame turn, whose body writeBody sends concurrently.
+func watchIdleBody(conn net.Conn, idle time.Duration) *idleGuard {
+	g := watchIdle(conn, idle)
+	g.hasBody = true
+	return g
+}
+
+// keepAliveGrace is how long after the last body progress the reply read goes on stepping over
+// keep-alives, whatever their number. A body still being written gets the idle budget: progress
+// shows only once a whole chunk is handed over, and a slow or briefly stalled link can take longer
+// over one than the few seconds the bare count lasts. A complete one gets postBodyGrace, and a turn
+// without a body nothing.
+func (g *idleGuard) keepAliveGrace() time.Duration {
+	if g.hasBody && !g.bodyDone.Load() {
+		return g.idle
+	}
+	return postBodyGrace(g.completedBody())
 }
 
 // idleCheckDivisor sets how often the watchdog samples the progress timestamp

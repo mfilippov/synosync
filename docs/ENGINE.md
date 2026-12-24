@@ -544,10 +544,13 @@ every 15 min, so an outage of hours shows whether the loop is alive.
 
   - `drainslice.go` - a pass over the queue runs in slices of 5 to 10 minutes (5x what the
     last scan+pull took, never under 2x); between them the loop scans and pulls events, for
-    2 minutes at most (`pullBudget`), WITHOUT the long poll.
+    2 minutes at most over all views (`pullBudget`; each gap starts with the view after the
+    last one reached), WITHOUT the long poll.
     Before, a backlog of hours hid every new local and remote change until it ended. A
     resumed pass keeps its cursor, fixed end and dead marks; its blocked keys are re-read
-    from the queue (everything still queued below the cursor). The FRESH lane runs ops
+    from the queue (everything still queued below the cursor; so a REPLACED op's successor
+    keeps its seq, `RecordDeadLetterAndReplace` - at the tail, a dependent rename ran before
+    the mkdir that places its node). The FRESH lane runs ops
     enqueued since the yield ahead of the backlog, except those an older op overlaps by path,
     by the node's indexed path or by file id, or that follow a held one. Not coalesced on
     purpose: a mass delete stays one verified `remove` per node, because one recursive
