@@ -6,6 +6,12 @@ Notable changes to synosync. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-24
+
+### Changed
+
+- `limits.workers` accepts up to 8 connections (the default is still 3).
+
 ### Fixed
 
 - After a large local delete, the uploads and removes of the vanished files now
@@ -45,6 +51,8 @@ Notable changes to synosync. The format follows
   the time while it drains.
 - With `log_level` set to debug, the log reports once a minute how long the server takes
   per request type.
+- A folder renamed on the server while its creation was still queued here no longer
+  risks staying under its old name.
 
 ## [0.1.2] - 2026-12-17
 
