@@ -794,3 +794,24 @@ func TestQueuedOpsBySeqLooksUpOnlyTheGivenOps(t *testing.T) {
 		t.Fatalf("QueuedOpsBySeq(nil) = %v, %v; want empty", none, err)
 	}
 }
+
+// TestLastQueuedSeqStepsOverMalformedKeys pins that a damaged key sorting last does not hide the
+// ops before it.
+func TestLastQueuedSeqStepsOverMalformedKeys(t *testing.T) {
+	s, _ := openTemp(t)
+	if last, err := s.LastQueuedSeq(); err != nil || last != 0 {
+		t.Fatalf("LastQueuedSeq of an empty queue = %d, %v; want 0", last, err)
+	}
+	seq, err := s.Enqueue(Op{Type: OpUpload, Direction: DirOutbound, ViewID: 1, Path: "a"})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketQueue).Put([]byte{0xff, 0xff, 0xff}, []byte("{}"))
+	}); err != nil {
+		t.Fatalf("insert malformed key: %v", err)
+	}
+	if last, err := s.LastQueuedSeq(); err != nil || last != seq {
+		t.Fatalf("LastQueuedSeq = %d, %v; want %d", last, err, seq)
+	}
+}

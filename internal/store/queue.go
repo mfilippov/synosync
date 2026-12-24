@@ -565,12 +565,17 @@ func (s *Store) HasQueuedOps() (bool, error) {
 }
 
 // LastQueuedSeq returns the newest queued op's sequence, or 0 when the queue is empty. Later ops
-// always sort after it: sequences are never reused.
+// always sort after it: sequences are never reused. A malformed key is stepped over, as every reader
+// does: taken for an empty queue, it would make a sliced drain start from the head every time.
 func (s *Store) LastQueuedSeq() (uint64, error) {
 	var seq uint64
 	err := s.view(func(tx *bolt.Tx) error {
-		if k, _ := tx.Bucket(bucketQueue).Cursor().Last(); len(k) == 8 {
-			seq = decodeUint64(k)
+		c := tx.Bucket(bucketQueue).Cursor()
+		for k, _ := c.Last(); k != nil; k, _ = c.Prev() {
+			var ok bool
+			if seq, ok = decodeUint64OK(k); ok {
+				return nil
+			}
 		}
 		return nil
 	})
