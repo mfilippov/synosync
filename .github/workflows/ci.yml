@@ -166,7 +166,7 @@ jobs:
         run: make vulncheck-cross
 
       - name: Lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           # install-mode goinstall builds golangci-lint from source with the
           # Go 1.27 toolchain set up above, so it can analyze this module's
@@ -344,7 +344,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - id: sign
-        uses: mfilippov/github-codesign/request-signature@7e672775e21df021ad0878d651157fbef9c302f3 # v1.0.5
+        uses: mfilippov/github-codesign/request-signature@f1227959b53c5b3316250d34bb18802cae836445 # v1.0.6
         with:
           artifact: unsigned
 
@@ -396,7 +396,7 @@ jobs:
       # The signed files came back through the self-hosted runner: prove they are the attested
       # GitHub-hosted build plus a valid signature by the pinned certificate.
       - name: Verify the signatures
-        uses: mfilippov/github-codesign/verify-signed@7e672775e21df021ad0878d651157fbef9c302f3 # v1.0.5
+        uses: mfilippov/github-codesign/verify-signed@f1227959b53c5b3316250d34bb18802cae836445 # v1.0.6
         with:
           signed: ${{ runner.temp }}/signed
           unsigned: ${{ runner.temp }}/unsigned
